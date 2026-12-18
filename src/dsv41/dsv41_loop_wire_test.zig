@@ -14,7 +14,6 @@ const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const kv_cache = @import("../kv_cache.zig");
-const cooler_side = @import("../cooler_side.zig");
 const test_support = @import("../test_support.zig");
 const model_registry = @import("../model_registry.zig");
 const prefix_cache = @import("../prefix_cache.zig");
@@ -340,18 +339,14 @@ const TinyServed = struct {
     config: model_mod.ModelConfig,
     weights: model_weights.Weights,
     xfm: trunk_mod.Trunk,
-    was_engine: bool,
 
-    fn open(gpa: std.mem.Allocator, loop_spec: dsv41_loop.LoopSpec, dspark: bool, on_engine: bool) !TinyServed {
-        return openWithCache(gpa, loop_spec, dspark, on_engine, 64 << 20);
+    fn open(gpa: std.mem.Allocator, loop_spec: dsv41_loop.LoopSpec, dspark: bool) !TinyServed {
+        return openWithCache(gpa, loop_spec, dspark, 64 << 20);
     }
 
-    fn openWithCache(gpa: std.mem.Allocator, loop_spec: dsv41_loop.LoopSpec, dspark: bool, on_engine: bool, cache_bytes: u64) !TinyServed {
+    fn openWithCache(gpa: std.mem.Allocator, loop_spec: dsv41_loop.LoopSpec, dspark: bool, cache_bytes: u64) !TinyServed {
         const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
         const io = std.Io.Threaded.global_single_threaded.io();
-        const was_engine = mlx.engine.enabled;
-        mlx.engine.enabled = on_engine;
-        errdefer test_support.restoreEngine(was_engine);
 
         var cfg = try model_parse.parseConfig(io, gpa, dir);
         errdefer cfg.deinit(gpa);
@@ -363,21 +358,19 @@ const TinyServed = struct {
         cfg.loop.spec = loop_spec;
         // Explicit test LoopSpec literals omit cd_omega_given when testing cd_omega == 0.
         if (!cfg.loop.spec.cd_omega_given and cfg.loop.spec.cd_omega == 0) cfg.loop.spec.cd_omega_given = true;
-        cooler_side.forTest(&cfg, on_engine);
 
         var weights = try model_weights.loadWeightsForConfig(io, gpa, dir, &cfg, false);
         errdefer weights.deinit();
         var xfm = try trunk_mod.Trunk.init(io, gpa, cfg, &weights);
         errdefer xfm.deinit();
         arch.adoptLoaded(&cfg, &xfm.config);
-        return .{ .gpa = gpa, .config = cfg, .weights = weights, .xfm = xfm, .was_engine = was_engine };
+        return .{ .gpa = gpa, .config = cfg, .weights = weights, .xfm = xfm };
     }
 
     fn deinit(self: *TinyServed) void {
         self.xfm.deinit();
         self.weights.deinit();
         self.config.deinit(self.gpa);
-        test_support.restoreEngine(self.was_engine);
     }
 
     fn model(self: *TinyServed) *dsv41_model.Model {
@@ -447,7 +440,7 @@ test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacke
 
     // 1. Stock baseline (loop OFF)
     const stock_prefill, const stock_step = blk: {
-        var srv = try TinyServed.open(gpa, .{}, false, true);
+        var srv = try TinyServed.open(gpa, .{}, false);
         defer srv.deinit();
         try testing.expect(!srv.config.loop.active);
         try testing.expectEqual(@as(u32, 0), dsv41_config.ofPtr(&srv.config).?.loopExtraLayers());
@@ -472,7 +465,7 @@ test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacke
 
     // 2. T=1 (!control) MUST be bit-exact identical to stock, and zero-B+zero-entry at T=2 leaves sites unbound.
     {
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_trainer, .depth = 1 }, false, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_trainer, .depth = 1 }, false);
         defer srv.deinit();
         try testing.expect(srv.config.loop.active);
         try testing.expectEqual(@as(u32, 1), srv.config.loop.depth);
@@ -496,7 +489,7 @@ test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacke
 
     // Zero-B + zero-entry: all LoRA sites stay null (zero-B skipped) and stacked down is null.
     {
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_zero, .depth = 2 }, false, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_zero, .depth = 2 }, false);
         defer srv.deinit();
         const m = srv.model();
         const lp = m.loop.?;
@@ -507,7 +500,7 @@ test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacke
 
     // 3. T=2 and T=3 (both .trainer and .sushi): verify stacked == unstacked BIT-FOR-BIT, visit schedule, and non-trivial delta.
     for ([_]struct { []const u8, dsv41_loop.Round }{ .{ exp_trainer, .trainer }, .{ exp_sushi, .sushi } }) |case| {
-        var srv2 = try TinyServed.open(gpa, .{ .enabled = true, .dir = case[0], .depth = 2 }, false, true);
+        var srv2 = try TinyServed.open(gpa, .{ .enabled = true, .dir = case[0], .depth = 2 }, false);
         defer srv2.deinit();
         try testing.expect(srv2.config.loop.active);
         try testing.expectEqual(@as(u32, 2), srv2.config.loop.depth);
@@ -578,7 +571,7 @@ test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacke
 
         // T=3 produces a distinct trajectory from T=2.
         if (case[1] == .trainer) {
-            var srv3 = try TinyServed.open(gpa, .{ .enabled = true, .dir = case[0], .depth = 3 }, false, true);
+            var srv3 = try TinyServed.open(gpa, .{ .enabled = true, .dir = case[0], .depth = 3 }, false);
             defer srv3.deinit();
             try testing.expectEqual(@as(u32, 2), dsv41_config.ofPtr(&srv3.config).?.loopExtraLayers());
             try testing.expectEqual(@as(usize, 10), srv3.xfm.expert_stream.?.visitCount());
@@ -598,9 +591,6 @@ test "dsv41 loop wire: T=1 bit-exact stock, T=2/T=3 forward, stacked vs unstacke
     // 4. Independent LoopCD-Hidden kernel parity check vs host f64 reference (mixed thinking_mask).
     {
         const s = mlx.engine.stream();
-        const was_eng = mlx.engine.enabled;
-        mlx.engine.enabled = true;
-        defer test_support.restoreEngine(was_eng);
         const host = mlx.engine.enter(s);
         defer host.end();
         const wide = mlx.engine.widePhase();
@@ -640,7 +630,7 @@ test "dsv41 loop wire: joined multi-row decode with mixed thinking_mask is bit-e
     const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_cd", &tiny_cfg, .{});
     defer gpa.free(exp_dir);
 
-    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.5, .cd_ref = .prev }, false, true);
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.5, .cd_ref = .prev }, false);
     defer srv.deinit();
     const m = srv.model();
     m.serves_rows = true;
@@ -761,7 +751,7 @@ test "dsv41 loop wire: DSpark verify partial accept and abortVerifyReq rollback 
     const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_ds", &tiny_cfg, .{});
     defer gpa.free(exp_dir);
 
-    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2 }, true, true);
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2 }, true);
     defer srv.deinit();
     const m = srv.model();
     m.serves_rows = true;
@@ -886,15 +876,12 @@ test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/res
     const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_pfx", &tiny_cfg, .{});
     defer gpa.free(exp_dir);
 
-    // 1. Refusal: --loop on MLX engine opt-out is refused cleanly.
-    try testing.expectError(error.LoopRequiresCooler, TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2 }, false, false));
-
-    // 2. Prefix namespace isolation: stock vs T=2 vs T=2+cd_omega produce distinct diskLayoutKey strings.
-    var srv_stock = try TinyServed.open(gpa, .{}, false, true);
+    // Prefix namespace isolation: stock vs T=2 vs T=2+cd_omega produce distinct diskLayoutKey strings.
+    var srv_stock = try TinyServed.open(gpa, .{}, false);
     defer srv_stock.deinit();
-    var srv_t2 = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2 }, false, true);
+    var srv_t2 = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2 }, false);
     defer srv_t2.deinit();
-    var srv_cd = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.4 }, false, true);
+    var srv_cd = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.4 }, false);
     defer srv_cd.deinit();
 
     const k_stock = (try dsv41_prefix.diskLayoutKey(gpa, &srv_stock.config, dir, &srv_stock.xfm)).?;
@@ -910,7 +897,7 @@ test "dsv41 loop wire: prefix-cache namespace isolation, extra_rings capture/res
     // Adapter round changes the arena and warm sweep. The shader scope shares identical kernel geometry.
     const exp_sushi = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_pfx_sushi", &tiny_cfg, .{ .round = .sushi });
     defer gpa.free(exp_sushi);
-    var srv_sushi = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_sushi, .depth = 2 }, false, true);
+    var srv_sushi = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_sushi, .depth = 2 }, false);
     defer srv_sushi.deinit();
     const mk: @import("../pipeline_manifest.zig").Key = .{ .build = "0123456789abcdef".*, .scope = "fedcba9876543210".* };
     const env_tr = dsv41_plan.envelopeKeyFor(mk, srv_t2.model(), srv_t2.xfm.expert_stream, 64, 16, 1, false, false, 0, false);
@@ -987,7 +974,7 @@ test "dsv41 loop wire: D97 sealed plans warm with 0 late pipelines, 0 PlanEscape
     const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_plan", &tiny_cfg, .{});
     defer gpa.free(exp_dir);
 
-    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35 }, true, true);
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35 }, true);
     defer srv.deinit();
     const m = srv.model();
     const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
@@ -1073,7 +1060,7 @@ test "dsv41 loop wire: a non-thinking request under armed LoopCD releases its sh
     const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_skip_wt", &tiny_cfg, .{});
     defer gpa.free(exp_dir);
 
-    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35 }, false, true);
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35 }, false);
     defer srv.deinit();
     const m = srv.model();
     try testing.expect(m.loop.?.cdArmed());
@@ -1145,7 +1132,7 @@ test "dsv41 loop wire: final core pass skips settleLast / settleLastRows without
     // Open with a budgeted expert cache so layers stream with route speculation (`spec.can == true`),
     // and cd_omega > 0 so toggling cd_on / seg.loop_cd cleanly compares no-cd vs cd on the exact same model.
     const cache_bytes = 3 * tiny_cfg.layers * try @import("dsv41_stream.zig").expertBytes(&tiny_cfg);
-    var srv = try TinyServed.openWithCache(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.25, .cd_ref = .prev }, false, true, cache_bytes);
+    var srv = try TinyServed.openWithCache(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.25, .cd_ref = .prev }, false, cache_bytes);
     defer srv.deinit();
     const m = srv.model();
     m.serves_rows = true;
@@ -1285,7 +1272,7 @@ test "dsv41 loop wire: fused #2/#3/#4a/#4b parity vs unfused ref across L=1 and 
         .{ .dir = exp_tr, .round = .trainer },
         .{ .dir = exp_su, .round = .sushi },
     }) |rc| {
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = rc.dir, .depth = 2 }, false, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = rc.dir, .depth = 2 }, false);
         defer srv.deinit();
         const m = srv.model();
         const lp = m.loop.?;
@@ -1694,7 +1681,7 @@ test "dsv41 loop wire: resident adapted MoE folds expand 0-ULP bit-exact, avoids
     });
     defer gpa.free(export_path);
 
-    var served = try TinyServed.open(gpa, .{ .enabled = true, .dir = export_path, .depth = 3 }, false, true);
+    var served = try TinyServed.open(gpa, .{ .enabled = true, .dir = export_path, .depth = 3 }, false);
     defer served.deinit();
     const m = served.model();
     const lp = m.loop.?;
@@ -1832,7 +1819,7 @@ test "dsv41 loop wire: shared-folded LoRA rides resident adapted layers (shared_
         });
         defer gpa.free(export_path);
 
-        var served = try TinyServed.open(gpa, .{ .enabled = true, .dir = export_path, .depth = 3 }, false, true);
+        var served = try TinyServed.open(gpa, .{ .enabled = true, .dir = export_path, .depth = 3 }, false);
         defer served.deinit();
         const m = served.model();
         const lp = m.loop.?;
@@ -1988,7 +1975,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-loop produces verified folded_trunk.
     var live_prefix_key: []u8 = undefined;
     var live_logits: []f32 = undefined;
     {
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false);
         defer srv.deinit();
         const m = srv.model();
         const lp = m.loop.?;
@@ -2035,7 +2022,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-loop produces verified folded_trunk.
     // 3. Open served model on the folded loop export: verify folded trunk binds, 0 live LoRAs uploaded,
     //    prefix-cache & plan-envelope keys are isolated, stock fused chains run, and logits match within LDLQ tolerance.
     {
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false);
         defer srv.deinit();
         const m = srv.model();
         const lp = m.loop.?;
@@ -2122,7 +2109,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-loop produces verified folded_trunk.
         try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_LIVE", "1", 1));
         defer _ = unsetenv("SUSHI_LOOP_LIVE");
 
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false);
         defer srv.deinit();
         const m = srv.model();
         const lp = m.loop.?;
@@ -2152,7 +2139,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-loop produces verified folded_trunk.
         raw[pos] = if (raw[pos] == '0') '1' else '0';
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = ft_path, .data = raw });
 
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, false);
         defer srv.deinit();
         const m = srv.model();
         const lp = m.loop.?;
@@ -2199,7 +2186,7 @@ test "dsv41 loop wire: calibrated LDLQ folded_trunk seals D97 plans with 0 late 
         .expert_cache_bytes = 64 << 20,
     }, null);
 
-    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35 }, true, true);
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35 }, true);
     defer srv.deinit();
     const m = srv.model();
     try testing.expect(m.loop.?.folded_active);
@@ -2324,7 +2311,7 @@ test "dsv41 loop early-exit: convergedRows unit invariants and threshold=0 vs th
     const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_ee_parity", &tiny_cfg, .{});
     defer gpa.free(exp_dir);
 
-    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.25, .cd_ref = .first }, false, true);
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.25, .cd_ref = .first }, false);
     defer srv.deinit();
     const m = srv.model();
     m.serves_rows = true;
@@ -2385,7 +2372,7 @@ test "dsv41 loop early-exit: always-exit KV ring sync, full T=3 follow-up, DSpar
     const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_ee_kv", &tiny_cfg, .{ .zero_entry = true });
     defer gpa.free(exp_dir);
 
-    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3 }, true, true);
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3 }, true);
     defer srv.deinit();
     const m = srv.model();
     m.serves_rows = true;
@@ -2583,9 +2570,9 @@ test "dsv41 loop early-exit: unanimous L=4 solo & joined exit + LoopCD (.first a
     defer gpa.free(exp_dir);
 
     for ([_]dsv41_loop.CdRef{ .first, .prev }) |cd_ref| {
-        var srv_t2 = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35, .cd_ref = cd_ref }, false, true);
+        var srv_t2 = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.35, .cd_ref = cd_ref }, false);
         defer srv_t2.deinit();
-        var srv_t3 = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.35, .cd_ref = cd_ref }, false, true);
+        var srv_t3 = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.35, .cd_ref = cd_ref }, false);
         defer srv_t3.deinit();
 
         const m2 = srv_t2.model();
@@ -2726,7 +2713,7 @@ test "dsv41 loop early-exit: D97 sealed plans warm with 0 late pipelines, 0 Plan
     const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_ee_plan", &tiny_cfg, .{ .zero_entry = true });
     defer gpa.free(exp_dir);
 
-    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.25, .cd_ref = .prev }, true, true);
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.25, .cd_ref = .prev }, true);
     defer srv.deinit();
     const m = srv.model();
     const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
@@ -2917,7 +2904,6 @@ test "dsv41 loop wire: use_fixed zero-copy loop transitions and zero-alloc Selec
         var srv = try TinyServed.openWithCache(
             gpa,
             .{ .enabled = true, .dir = tc.exp, .depth = 3, .cd_omega = 0.15, .cd_ref = tc.cd_ref },
-            true,
             true,
             cache_bytes,
         );
@@ -3167,9 +3153,6 @@ test "dsv41 loop wire: use_fixed zero-copy loop transitions and zero-alloc Selec
 test "dsv41 loop wire: applyLoopCdRows handles > 32 rows mixed loop_cd without silent drop or 0xFFFFFFFF aliasing" {
     try mlx.requireGpu();
     const gpa = testing.allocator;
-    const was_en = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_en);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();
@@ -3286,7 +3269,7 @@ test "dsv41 loop wire: batched concurrency batch=2,4 folded-loop + mixed loop_cd
         .expert_cache_bytes = 64 << 20,
     }, null);
 
-    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.35 }, true, true);
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.35 }, true);
     defer srv.deinit();
     const m = srv.model();
     try testing.expect(m.loop.?.folded_active);
@@ -3479,7 +3462,7 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
     var base_cp_valid = false;
     defer if (base_cp_valid) base_cp.deinit(gpa);
     {
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true);
         defer srv.deinit();
         const m = srv.model();
         try testing.expectEqual(@as(u32, 0), m.loop.?.ring_window);
@@ -3508,7 +3491,7 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
     {
         try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_RING_WINDOW", "0", 1));
         defer _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true);
         defer srv.deinit();
         const m = srv.model();
         try testing.expectEqual(@as(u32, 0), m.loop.?.ring_window);
@@ -3534,7 +3517,7 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
     {
         try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_RING_WINDOW", "4", 1));
         defer _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true);
         defer srv.deinit();
         const m = srv.model();
         m.serves_rows = true;
@@ -3704,7 +3687,7 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
     {
         try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_RING_WINDOW", "12", 1));
         defer _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true);
         defer srv.deinit();
         const m = srv.model();
         m.serves_rows = true;
@@ -3786,7 +3769,7 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
     {
         try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_RING_WINDOW", "40", 1));
         defer _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true);
         defer srv.deinit();
         const m = srv.model();
         m.serves_rows = true;
@@ -4086,7 +4069,7 @@ test "dsv41 loop wire: manifest-driven delta_rms_match parity, zero-delta guard,
     // 2. Absent vs explicit `delta_rms_match: false` -> identical digest and 0-ULP bit-exact logits.
     var digest_absent: u64 = 0;
     const logits_absent = blk: {
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_absent, .depth = 3 }, false, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_absent, .depth = 3 }, false);
         defer srv.deinit();
         const m = srv.model();
         try testing.expect(!srv.config.loop.delta_rms_match);
@@ -4106,7 +4089,7 @@ test "dsv41 loop wire: manifest-driven delta_rms_match parity, zero-delta guard,
     defer gpa.free(logits_absent);
 
     const logits_false = blk: {
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_false, .depth = 3 }, false, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_false, .depth = 3 }, false);
         defer srv.deinit();
         const m = srv.model();
         try testing.expect(!srv.config.loop.delta_rms_match);
@@ -4138,7 +4121,7 @@ test "dsv41 loop wire: manifest-driven delta_rms_match parity, zero-delta guard,
         defer ex_true.deinit();
         try testing.expect(ex_true.meta.delta_rms_match);
 
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_true, .depth = 3 }, true, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_true, .depth = 3 }, true);
         defer srv.deinit();
         const m = srv.model();
         try testing.expect(srv.config.loop.delta_rms_match);
@@ -4292,7 +4275,7 @@ test "dsv41 loop wire: manifest-driven delta_rms_match parity, zero-delta guard,
     {
         var ex_zb = try dsv41_loop.load(gpa, io, dir_zero_b, dsv41_lora.Geometry.of(c));
         defer ex_zb.deinit();
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_zero_b, .depth = 3 }, false, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_zero_b, .depth = 3 }, false);
         defer srv.deinit();
         const m = srv.model();
         const s = dsv41_model.stateStream(m);
@@ -4479,7 +4462,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
     var stock_loop_prefix_key: []u8 = undefined;
     var stock_loop_draft_logits: []f32 = undefined;
     {
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true);
         defer srv.deinit();
         const m = srv.model();
         const lp = m.loop.?;
@@ -4525,7 +4508,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
 
     // 4. Stock T=1 (--loop off) MUST stay 100% untouched even with folded_dspark.safetensors present.
     {
-        var srv = try TinyServed.open(gpa, .{}, true, true);
+        var srv = try TinyServed.open(gpa, .{}, true);
         defer srv.deinit();
         const m = srv.model();
         try testing.expect(m.loop == null);
@@ -4536,7 +4519,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
     // 5. Open served model on --loop T=3 with DSpark on: verify folded_dspark swaps cleanly, 0 leaked arrays,
     //    memoryAudit/widthExact sound, pre-load probeLoop scopeKey matches post-load, and draft logits change cleanly.
     {
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true);
         defer srv.deinit();
         const m = srv.model();
         const lp = m.loop.?;
@@ -4600,7 +4583,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
         try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_DSPARK_OFF", "1", 1));
         defer _ = unsetenv("SUSHI_LOOP_DSPARK_OFF");
 
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true);
         defer srv.deinit();
         const m = srv.model();
         const lp = m.loop.?;
@@ -4631,7 +4614,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
         raw[pos] = if (raw[pos] == '0') '1' else '0';
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fd_path, .data = raw });
 
-        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true, true);
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true);
         defer srv.deinit();
         const m = srv.model();
         const lp = m.loop.?;

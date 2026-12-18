@@ -190,7 +190,6 @@ fn dryPend(m: *const Model, st: *store_mod.State, n: usize) !void {
 /// Reseeds an already-reserved dry `State` to token position `n` without reallocating its fixed buffers.
 fn reseedDryState(m: *const Model, st: *store_mod.State, n: usize) !void {
     st.dropVerify();
-    st.main_lazy = false;
     st.n = n;
     try dryPend(m, st, n);
     if (m.hash) |hs| {
@@ -204,7 +203,7 @@ fn reseedDryState(m: *const Model, st: *store_mod.State, n: usize) !void {
 /// Must be called inside a `.dry` recorder scope so fixed Cooler owners live on the dry recorder, never the pool.
 pub fn dryState(m: *Model, n: usize, reach: usize) !void {
     const st = try dsv41_model.ensureState(m);
-    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, m.onEngine(), reach, dsv41_model.stateStream(m));
+    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, reach, dsv41_model.stateStream(m));
     try reseedDryState(m, st, n);
 }
 
@@ -260,7 +259,6 @@ pub fn ensureSpecFixed(m: *Model) !void {
         try exl3.kernels.prepareGemmNax(dec, .tile_major, s);
         try exl3.rate_groups.prepareSharedCaches(s);
     }
-    if (!m.onEngine()) return;
     switch (m.experts) {
         .hook => |hk| if (hk.fix_spec) |fix| try fix(hk.ctx),
         .resident => {},
@@ -311,7 +309,7 @@ const DryRequests = struct {
 
 fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids, driver: *plan.Driver, shared: ?*DryRequests) !plan_trace.Trace {
     try ensureSpecFixed(m);
-    if (probe.phase == .draft and probe.draft_sampled and m.onEngine()) {
+    if (probe.phase == .draft and probe.draft_sampled) {
         try sampler_draw.settle(m.cfg.vocab, .float32, dsv41_model.stateStream(m));
     }
     const own = dsv41_model.ownBegin(m);
@@ -650,7 +648,7 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
     p.narrow = .{};
     const max_r = maxRatio(&m.cfg);
     const has_vision = hasVisionRows(m);
-    const spec_off_differs = m.route_spec and m.onEngine();
+    const spec_off_differs = m.route_spec;
     var probes: usize = 0;
 
     // 1. Decode step (L = 1) and narrow forwards (2, route_spec_rows, DECODE_ROWS_MAX).
@@ -1899,7 +1897,7 @@ const Measure = struct {
     requests: *DryRequests,
 
     fn run(self: Measure, m: *Model, _: std.mem.Allocator, _: usize, probe: Probe) !void {
-        const reuse = m.onEngine() and (probe.phase == .finish_verify_joined or
+        const reuse = (probe.phase == .finish_verify_joined or
             (probe.phase == .draft_batch and probe.groups.len > 1));
         // Never feed a draft rings written by a previous finish.
         if (reuse and self.requests.phase != probe.phase) {
@@ -2020,7 +2018,7 @@ pub const DrySession = struct {
 
     pub fn runProbe(self: *DrySession, probe: Probe, ids_kind: Ids) !void {
         const m = self.m;
-        if (probe.phase == .draft and probe.draft_sampled and m.onEngine() and !self.settled_sampled) {
+        if (probe.phase == .draft and probe.draft_sampled and !self.settled_sampled) {
             try sampler_draw.settle(m.cfg.vocab, .float32, dsv41_model.stateStream(m));
             self.settled_sampled = true;
         }
@@ -2650,7 +2648,7 @@ pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) !bool {
 /// Returns false when no plans exist, under TP, or after `core.sealed`.
 pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) !bool {
     const p = m.plans orelse m.recorded orelse return false;
-    if (!plan.dryWarmEligibleNow(m.onEngine(), true, tp.on())) return false;
+    if (!plan.dryWarmEligibleNow(true, true, tp.on())) return false;
     if (m.plans) |pl| try pl.releaseAliasLease();
     if (m.loop != null) try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
 
@@ -2922,7 +2920,6 @@ fn modelFlagsMask(m: *const Model, cache_bias_on: bool, tight_residency: bool) u
         m.shared_fold,
         m.decode_engram_ahead,
         m.dspark_exact,
-        m.lazy_start,
         m.pack_kv,
         m.sync_layers,
         m.attn_apart,
@@ -3212,7 +3209,6 @@ test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_pl
     m.shared_fold = false;
     m.decode_engram_ahead = false;
     m.dspark_exact = false;
-    m.lazy_start = false;
     m.pack_kv = false;
     m.sync_layers = false;
     m.attn_apart = false;
