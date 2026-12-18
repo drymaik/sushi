@@ -247,9 +247,6 @@ pub var gdn_batched_logged: bool = false;
 /// GatedDeltaNet gating chain: g = exp(-exp(A_log) * softplus(a + dt_bias)),
 /// computed in float32 for stability and returned as `gate_dtype` (an f32 gate also adds
 /// a + dt_bias in f32, as the HF reference does). Mirrors mlx-lm's `compute_g` (which is
-/// No-op on Sushi Cooler (zero MLX JIT closures).
-pub fn compileGdnGate(_: *Trunk) void {}
-
 /// Pure GatedDeltaNet gating chain: g = exp(-exp(A_log) * softplus(a + dt_bias)).
 /// Returns owned array.
 pub fn gdnGateChain(A_log: mlx.mlx_array, a: mlx.mlx_array, dt_bias: mlx.mlx_array, gate_dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -519,7 +516,7 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
         }
     }
     var used_in_place = false;
-    if (in.direct_conv_out) |conv_dst| if (mlx.engine.isStream(s)) {
+    if (in.direct_conv_out) |conv_dst| {
         const q_shape = [_]c_int{ in.batch, in.seq, in.hk, in.dk };
         const v_shape = [_]c_int{ in.batch, in.seq, in.hv, in.dv };
         const st_shape = [_]c_int{ in.batch, nkeep, c_dim };
@@ -545,7 +542,7 @@ pub fn gdnPreworkFused(s: mlx.mlx_stream, in: GdnPreworkArgs) !?GdnPrework {
                 p.* = .{ .ctx = null };
             }
         }
-    };
+    }
     if (!used_in_place) {
         var outputs_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(outputs_vec);
@@ -1512,7 +1509,6 @@ fn gdnPreworkCase(gate_dt: mlx.mlx_dtype) !void {
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    compileGdnGate(&xfm);
     var prng = std.Random.DefaultPrng.init(0x6D1);
     const rnd = prng.random();
 
@@ -2965,9 +2961,9 @@ pub fn prepareSharedConstants(self: *Trunk) !void {
     const need_zs = qs.gdn_zero_state == null and cfg.linear_num_value_heads > 0 and cfg.linear_value_head_dim > 0 and cfg.linear_key_head_dim > 0;
     const need_zc = qs.gdn_zero_conv == null and cfg.linear_conv_kernel_dim > 1;
     if (qs.gdn_q_scale != null and qs.gdn_k_scale != null and qs.gdn_ones_w != null and qs.gdn_eps != null and !need_zs and !need_zc) return;
-    if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) return error.CacheFillDry;
-    const owned = if (mlx.engine.isStream(self.s)) mlx.engine.widePhase() else null;
-    defer if (owned) |w| w.end();
+    if (mlx.engine.planActive()) return error.CacheFillDry;
+    const owned = mlx.engine.widePhase();
+    defer owned.end();
     const s = self.s;
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -3013,7 +3009,7 @@ fn getGdnEps(self: *Trunk) !CachedScalar {
     const scope = mlx.engine.enter(self.s);
     defer scope.end();
     const eps = try mlx.newFloat(self.config.rms_norm_eps);
-    if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) return .{ .arr = eps, .owned = true };
+    if (mlx.engine.planActive()) return .{ .arr = eps, .owned = true };
     qwen4_state.of(self).gdn_eps = eps;
     return .{ .arr = eps, .owned = false };
 }
@@ -3024,7 +3020,7 @@ fn getGdnOnesW(self: *Trunk, dk: c_int) !CachedScalar {
     var w = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(w);
     try mlx.check(mlx.mlx_ones(&w, &ones_shape, 1, .bfloat16, self.s));
-    if (mlx.engine.isStream(self.s) and mlx.engine.planActive()) return .{ .arr = w, .owned = true };
+    if (mlx.engine.planActive()) return .{ .arr = w, .owned = true };
     qwen4_state.of(self).gdn_ones_w = w;
     return .{ .arr = w, .owned = false };
 }
@@ -3097,9 +3093,8 @@ fn pickDirectRingSlot(
     input: mlx.mlx_array,
     elems: usize,
     dtype: mlx.mlx_dtype,
-    s: mlx.mlx_stream,
+    _: mlx.mlx_stream,
 ) ?DirectSlot {
-    if (!mlx.engine.isStream(s)) return null;
     const in_ours = input.ctx != null and mlx.engine.isOurs(input);
     const in_key: usize = if (in_ours) mlx.engine.storeKey(input) else 0;
     for ([2]u1{ turn, turn ^ 1 }) |idx| {
@@ -3119,9 +3114,8 @@ fn pickDirectSingleSlot(
     avoid: []const mlx.mlx_array,
     elems: usize,
     dtype: mlx.mlx_dtype,
-    s: mlx.mlx_stream,
+    _: mlx.mlx_stream,
 ) ?mlx.mlx_array {
-    if (!mlx.engine.isStream(s)) return null;
     const b = slot orelse return null;
     if (!matchesRingTarget(b, elems, dtype)) return null;
     const b_key = mlx.engine.storeKey(b);
@@ -3177,7 +3171,7 @@ fn commitSpecStateSeq(ssm: *SSMCacheEntry, next: *mlx.mlx_array, direct: ?mlx.ml
 }
 
 fn storeConvState(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stream) !void {
-    if (ssm.conv_fixed[0] == null and mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (ssm.conv_fixed[0] == null and @import("../tensor/plan/plan_api.zig").arenaActive()) {
         @import("../tensor/core.zig").setRefusal("qwen4_gdn.storeConvState: conv_fixed missing during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -3192,7 +3186,7 @@ fn storeConvState(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stream) 
 }
 
 fn storeSsmState(ssm: *SSMCacheEntry, next: *mlx.mlx_array, clear_replay: bool, s: mlx.mlx_stream) !void {
-    if (ssm.ssm_fixed[0] == null and mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (ssm.ssm_fixed[0] == null and @import("../tensor/plan/plan_api.zig").arenaActive()) {
         @import("../tensor/core.zig").setRefusal("qwen4_gdn.storeSsmState: ssm_fixed missing during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -3208,7 +3202,7 @@ fn storeSsmState(ssm: *SSMCacheEntry, next: *mlx.mlx_array, clear_replay: bool, 
 }
 
 fn storeSpecConvInput(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stream) !void {
-    if (ssm.spec_conv_fixed == null and mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (ssm.spec_conv_fixed == null and @import("../tensor/plan/plan_api.zig").arenaActive()) {
         @import("../tensor/core.zig").setRefusal("qwen4_gdn.storeSpecConvInput: spec_conv_fixed missing during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -3223,7 +3217,7 @@ fn storeSpecConvInput(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stre
 }
 
 fn storeSpecStateSeq(ssm: *SSMCacheEntry, next: *mlx.mlx_array, s: mlx.mlx_stream) !void {
-    if (ssm.spec_state_fixed == null and mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (ssm.spec_state_fixed == null and @import("../tensor/plan/plan_api.zig").arenaActive()) {
         @import("../tensor/core.zig").setRefusal("qwen4_gdn.storeSpecStateSeq: spec_state_fixed missing during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -3255,7 +3249,7 @@ fn holdSpecReplayDirect(ssm: *SSMCacheEntry, geo: gdn_decode.Geometry, inputs: g
 fn holdSpecReplay(ssm: *SSMCacheEntry, geo: gdn_decode.Geometry, inputs: gdn_decode.Inputs, ab_packed: bool, s: mlx.mlx_stream) !void {
     const has_ab_fixed = (ab_packed and ssm.spec_ab_fixed != null) or
         (!ab_packed and (ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null);
-    if (!has_ab_fixed and mlx.engine.isStream(s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+    if (!has_ab_fixed and @import("../tensor/plan/plan_api.zig").arenaActive()) {
         @import("../tensor/core.zig").setRefusal("qwen4_gdn.holdSpecReplay: spec_a/b fixed ring missing during an active arena execution");
         return error.FixedBlocksHeld;
     }
@@ -3814,7 +3808,7 @@ const CachedScalar = struct {
 };
 
 fn getGdnIntScalar(s: mlx.mlx_stream, v: c_int) !CachedScalar {
-    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    const side: u1 = 1;
     if (gdn_seq_scalars.get(side, v)) |arr| return .{ .arr = arr, .owned = false };
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -4133,7 +4127,7 @@ pub fn gatedDeltaNetProjected(
             _ = mlx.mlx_array_free(cast);
         };
         try mlx.check(mlx.mlx_astype(&cast, ssm.ssm_state, state_dtype, self.s));
-        if (mlx.engine.isStream(self.s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
             if (ssm.ssm_fixed[0] == null) {
                 @import("../tensor/core.zig").setRefusal("qwen4_gdn: ssm_state dtype cast requires ssm_fixed during an active arena execution");
                 return error.FixedBlocksHeld;
@@ -4410,7 +4404,7 @@ pub fn conv1dWithCache(
             ssm.conv_state = try fixed_ring.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, new_conv_state, @intCast(mlx.mlx_array_size(new_conv_state)), self.s);
             _ = mlx.mlx_array_free(new_conv_state);
         } else {
-            if (mlx.engine.isStream(self.s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+            if (@import("../tensor/plan/plan_api.zig").arenaActive()) {
                 @import("../tensor/core.zig").setRefusal("qwen4_gdn.conv1dWithCache: conv_fixed missing during an active arena execution");
                 return error.FixedBlocksHeld;
             }
@@ -4430,7 +4424,7 @@ pub fn conv1dWithCache(
     // so partial-accept rollback can slice the accepted-position conv_state
     // without a re-forward. Refcount-shared; freed at the end of the round.
     if (self.spec_capture_ssm) {
-        if (ssm.spec_conv_fixed == null and mlx.engine.isStream(self.s) and @import("../tensor/plan/plan_api.zig").arenaActive()) {
+        if (ssm.spec_conv_fixed == null and @import("../tensor/plan/plan_api.zig").arenaActive()) {
             @import("../tensor/core.zig").setRefusal("qwen4_gdn.conv1dWithCache: spec_conv_fixed missing during an active arena execution");
             return error.FixedBlocksHeld;
         }
@@ -4874,9 +4868,6 @@ test "GDN blocked-seq and pipelined kernels: no worse than stock vs f64 ground t
     for (cases) |case| try gdnBlockedParityCase(case, s);
 
     // Verify Cooler precompiled sushi.metallib resolves gated_delta_pipelined_tb12 & blocked_tb16 at InT=float32 with zero MLX calls.
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const es = mlx.engine.stream();
     const scope = mlx.engine.enter(es);
     defer scope.end();
@@ -5266,7 +5257,6 @@ test "gdn gate at f32: graph chain and prework kernel agree far inside a bf16 st
     var cache = try KVCache.init(testing.allocator, 0);
     defer cache.deinit();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator, .cache = cache });
-    compileGdnGate(&xfm);
     var prng = std.Random.DefaultPrng.init(0x6A7F);
     const rnd = prng.random();
     const hk: c_int = 2;
@@ -5497,9 +5487,6 @@ test "GDN norm-gate -> int8: bit-exact parity across affine/fp8/mxfp8, swish/sig
     try mlx.requireGpu();
     if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
 
-    const was_engine = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_engine);
 
     const streams = [_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() };
     const plans = [_]PreQuantPlan{ .affine_g64, .affine_g128, .fp8_block_g128, .mxfp8_g32 };
@@ -5832,9 +5819,6 @@ test "M-10: runGdnPrework frees all 6 fused prework arrays on spec-capture and f
 test "GDN direct fixed-ring writes eliminate copy_into, preserve snapshots, and match rollback" {
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -6241,9 +6225,6 @@ test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without l
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
     const plan_api = @import("../tensor/plan/plan_api.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer @import("../test_support.zig").restoreEngine(was);
 
     const s = mlx.engine.stream();
     const off_scope = mlx.engine.makers(false);
@@ -6324,9 +6305,6 @@ test "qwen4_gdn: getGdnIntScalar enters Cooler stream under planActive without l
 test "GDN packed-ab direct_ab ring: hv=32 zero copy_into, 2-round rollback parity, non-sole safety, fault safety" {
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -6778,9 +6756,6 @@ test "issue #1053: gatedDeltaNetProjected dtype cast inside active arena lands i
     try mlx.requireGpu();
     const core = @import("../tensor/core.zig");
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
 

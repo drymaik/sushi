@@ -661,9 +661,6 @@ fn refLoopCd(
 
 test "qwen4 loop ops: warmCrossDtypeLoopPsos warms split-K loraDown for (bf16,f16) and (f16,f16) with 0 late pipelines" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
 
@@ -696,9 +693,6 @@ test "qwen4 loop ops: warmCrossDtypeLoopPsos warms split-K loraDown for (bf16,f1
 
 test "qwen4 loop ops: crossUpMix and crossUpMixInto match crossMix across bf16/f16 decode and wide prefill" {
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
 
@@ -1828,9 +1822,6 @@ test "qwen4 loop: v4 delta_rms_match entry/mixer parity (L=1, L=4, L=36), acc==0
 test "MTP partial-accept rollback rewinds extra-pass GDN and extra_kv when indexer_budget == 0" {
     const ssm_cache = @import("../ssm_cache.zig");
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
 
@@ -1904,9 +1895,6 @@ test "ensureQsaLayerFixed preserves live entry.qsa_pooled and qa.pooled_blocks o
     const qwen4_store = @import("qwen4_store.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer test_support.restoreEngine(eng_was);
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const wide = tensor_core.widePhase();
@@ -2034,9 +2022,6 @@ test "ensureQsaLayerFixed preserves live entry.qsa_pooled and qa.pooled_blocks o
 test "qwen4 loop checkpoint: lend/commit QSA history preserves captured core-GDN extra-pass states and populates handOverSsmCheckpoint end-point" {
     const ssm_cache = @import("../ssm_cache.zig");
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
 
@@ -2225,9 +2210,6 @@ test "qwen4_moe: fused loraUpPairSwigluStacked / loraUpPairSwiglu matches unfuse
     const qwen4_moe = @import("qwen4_moe.zig");
 
     try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
     mlx.engine.hold();
     defer arch_handle.engineHoldEnd();
 

@@ -63,7 +63,7 @@ pub fn coolerGap(config: *const ModelConfig) ?[]const u8 {
 
 test "qwen4 cooler: STQ/EXL3 packs and the BF16 checkpoint take the engine, no other format" {
     const cooler_side = @import("../cooler_side.zig");
-    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
+    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
     try std.testing.expectEqual(@as(?Format, .stq), formatOf(&c));
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
     c.trunk_quant = .{ .codebook = .spec1 };
@@ -116,7 +116,6 @@ test "qwen4 cooler: STQ/EXL3 packs and the BF16 checkpoint take the engine, no o
     c.expert_layout = .mxfp4_split;
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
     c.expert_layout = .exl3_k4;
-    c.cooler.for_test = null;
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
 }
 
@@ -128,9 +127,6 @@ test "qwen4 sample plan: kept refuses when all token slots are held instead of e
     const qwen4_sample = @import("qwen4_sample_plan.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const page: u64 = 65536;
@@ -196,9 +192,6 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
     const qwen4_plan = @import("qwen4_plan.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const page: u64 = 1 << 20;
@@ -421,9 +414,6 @@ pub fn ownBuiltWeights(xfm: *const Trunk) !void {
 test "qwen4 cooler: ownBuiltWeights packs pool-built trunk weights into 1 owned slab with bit-exact bytes and zero leaks" {
     const t = std.testing;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -492,9 +482,6 @@ test "qwen4 cooler: ownBuiltWeights packs pool-built trunk weights into 1 owned 
 test "qwen4 cooler: ownBuiltWeights discovers and slab-owns every Linear-only weight without misses or double-counts" {
     const t = std.testing;
     try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -625,9 +612,6 @@ test "qwen4 plan_exec: 32-row joined decode decouples MTP/verify-only fixed ring
     try mlx.requireGpu();
     const qwen4_plan = @import("qwen4_plan_exec.zig");
     const mtp_mod = @import("../mtp.zig");
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -773,9 +757,6 @@ test "qwen4_store: ensureQsaLayerFixed trims replaced pooled and score buffers o
     const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
     const wide = core.widePhase();
@@ -834,9 +815,6 @@ test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into m
     const load_settings = @import("../model_load/settings.zig");
     try mlx.requireGpu();
 
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
@@ -867,7 +845,6 @@ test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into m
     xfm.config.shared_expert_intermediate_size = 32;
     xfm.config.expert_layout = .exl3_k4;
     xfm.config.expert_quant_codebook = .spec1;
-    @import("../cooler_side.zig").forTest(&xfm.config, true);
 
     const geom: qwen4_loop.Geometry = .{
         .layers = xfm.config.num_hidden_layers,
@@ -987,9 +964,6 @@ test "qwen4 plan_exec (issue #661): concurrent solo MTP rows spill across all pr
     const qwen4_plan = @import("qwen4_plan.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer mlx.engine.enabled = eng_was;
     const scope = mlx.engine.enter(s);
     defer scope.end();
 
@@ -1156,9 +1130,6 @@ test "qwen4 plan_exec: held final_span_logits_fixed refuses inside active wide a
     const qwen4_plan = @import("qwen4_plan.zig");
 
     const s = mlx.engine.stream();
-    const eng_was = mlx.engine.enabled;
-    mlx.engine.enable();
-    defer @import("../test_support.zig").restoreEngine(eng_was);
     const scope = mlx.engine.enter(s);
     defer scope.end();
 
