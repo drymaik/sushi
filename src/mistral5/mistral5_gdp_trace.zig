@@ -1,39 +1,10 @@
 //! Per-token GDP checkpoints for speculative target verification.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const custom = @import("../tensor/metallib_custom.zig");
 const mlp = @import("mistral5_mlp.zig");
 const gdp = @import("mistral5_gdp.zig");
 const Arr = api.Arr;
-
-// The final outer block in both base kernels is the token loop. Save the initial
-// registers before it and each completed prefix inside it.
-fn traced(comptime base: custom.KernelSpec, comptime name: []const u8, comptime initial: []const u8, comptime store: []const u8) custom.KernelSpec {
-    @setEvalBranchQuota(20000);
-    const start = std.mem.indexOf(u8, base.source, "for (int t=0;") orelse @compileError("missing GDP token loop");
-    const end = std.mem.lastIndexOf(u8, base.source, "\n}") orelse @compileError("missing GDP token loop");
-    var spec = base;
-    spec.name = base.name ++ "_trace";
-    spec.source = base.source[0..start] ++ initial ++ "\n" ++ base.source[start..end] ++ "\n" ++ store ++ base.source[end..];
-    spec.outputs = base.outputs ++ &[_]custom.OutputSlot{mlp.output(name, .float32)};
-    return spec;
-}
-
-// Trace buffers are fresh and both channel strides and thread offsets are float4-aligned.
-pub const specs = [_]custom.KernelSpec{
-    traced(gdp.specs[0], "hist_seq",
-        \\for (uint r=0; r<3; ++r)
-        \\  *reinterpret_cast<device float4*>(hist_seq+r*ch+c)=p[r];
-    ,
-        \\  for (uint r=0; r<3; ++r)
-        \\    *reinterpret_cast<device float4*>(hist_seq+(size_t(t + 1)*3+r)*ch+c)=p[r];
-    ),
-    traced(gdp.specs[1], "state_seq",
-        \\*reinterpret_cast<device float4*>(state_seq+i*128+lane*4)=s;
-    ,
-        \\  *reinterpret_cast<device float4*>(state_seq+(size_t(t + 1)*out_dim+i)*128+lane*4)=s;
-    ),
-};
+pub const specs = @import("msl.zig").gdp_trace.specs;
 
 const max_rows = @import("mistral5_mtp.zig").max_rows;
 

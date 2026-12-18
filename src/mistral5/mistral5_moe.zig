@@ -5,9 +5,7 @@ const api = @import("../tensor/api.zig");
 const A = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
 const mxfp4_nax = @import("mistral5_mxfp4_nax.zig");
-const input = mlp.input;
-const output = mlp.output;
-
+const lossless = @import("mistral5_lossless_kernels.zig");
 pub const max_experts: c_int = 512;
 pub const max_top_k: u32 = 16;
 pub const max_latent_dim: c_int = 2048;
@@ -20,183 +18,13 @@ pub const RouteOpts = struct {
     clamp_scale: f32 = 16.0,
 };
 
-const lossless = @import("mistral5_lossless_kernels.zig");
-
-pub const gate_source =
-    \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
-    \\uint e=threadgroup_position_in_grid.x, t=threadgroup_position_in_grid.y*4;
-    \\uint n=min(4u,uint(shortcut_shape[0])-t), E=gate_shape[0], K=gate_shape[1];
-    \\uint tid=sg*32+lane;
-    \\float a[4]={};
-    \\if(!(K&7)) {
-    \\    for(uint k=tid*8;k<K;k+=1024) {
-    \\        uint4 w=*reinterpret_cast<const device uint4*>(gate+e*K+k);
-    \\        float4 lo=float4(as_type<bfloat4>(w.xy)), hi=float4(as_type<bfloat4>(w.zw));
-    \\        for(uint r=0;r<4;r++) if(r<n) {
-    \\            uint4 x=*reinterpret_cast<const device uint4*>(shortcut+(t+r)*K+k);
-    \\            a[r]+=dot(float4(as_type<bfloat4>(x.xy)),lo)+dot(float4(as_type<bfloat4>(x.zw)),hi);
-    \\        }
-    \\    }
-    \\} else {
-    \\    for(uint k=tid*4;k<K;k+=512) {
-    \\        float4 w=float4(*reinterpret_cast<const device bfloat4*>(gate+e*K+k));
-    \\        for(uint r=0;r<4;r++) if(r<n)
-    \\            a[r]+=dot(float4(*reinterpret_cast<const device bfloat4*>(shortcut+(t+r)*K+k)),w);
-    \\    }
-    \\}
-    \\threadgroup float red[4][4];
-    \\for(uint r=0;r<4;r++) {
-    \\    float v=simd_sum(a[r]);
-    \\    if(!lane) red[r][sg]=v;
-    \\}
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if(tid<n) logits[(t+tid)*E+e]=(red[tid][0]+red[tid][1])+(red[tid][2]+red[tid][3]);
-;
-
-pub const gate_mma_source =
-    \\uint lane=thread_index_in_simdgroup, sg=simdgroup_index_in_threadgroup;
-    \\uint T=shortcut_shape[0], E=gate_shape[0], K=gate_shape[1];
-    \\uint t=threadgroup_position_in_grid.y*16, e=threadgroup_position_in_grid.x*32;
-    \\uint tid=sg*32+lane, row=tid/8, col=tid%8*4;
-    \\threadgroup float A_s[16][32], B_s[32][32];
-    \\simdgroup_float8x8 acc[2];
-    \\for(uint j=0;j<2;j++)
-    \\    acc[j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    \\uint k=0;
-    \\do {
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    *reinterpret_cast<threadgroup float4*>(&A_s[row][col])=k+col<K ?
-    \\        float4(*reinterpret_cast<const device bfloat4*>(shortcut+size_t(min(t+row,T-1))*K+k+col)):float4(0);
-    \\    for(uint h=0;h<32;h+=16)
-    \\        *reinterpret_cast<threadgroup float4*>(&B_s[row+h][col])=k+col<K ?
-    \\            float4(*reinterpret_cast<const device bfloat4*>(gate+min(e+row+h,E-1)*K+k+col)):float4(0);
-    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    #pragma clang loop unroll(disable)
-    \\    for(uint d=0;d<32;d+=8) {
-    \\        simdgroup_float8x8 a,b;
-    \\        simdgroup_load(a,&A_s[sg/2*8][d],32);
-    \\        for(uint j=0;j<2;j++) {
-    \\            simdgroup_load(b,&B_s[sg%2*16+j*8][d],32,ulong2(0),true);
-    \\            simdgroup_multiply_accumulate(acc[j],a,b,acc[j]);
-    \\        }
-    \\    }
-    \\} while((k+=32)<K);
-    \\threadgroup float C_s[16][32];
-    \\for(uint j=0;j<2;j++) simdgroup_store(acc[j],&C_s[sg/2*8][sg%2*16+j*8],32);
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\for(uint r=sg;r<16;r+=4) if(t+r<T && e+lane<E)
-    \\    logits[size_t(t+r)*E+e+lane]=C_s[r][lane];
-;
-
-pub const router_source =
-    \\uint lane=thread_index_in_simdgroup,t=threadgroup_position_in_grid.y;
-    \\uint n=uint(NUM_EXPERTS),topk=uint(TOPK);
-    \\float keys[16];
-    \\#pragma unroll
-    \\for(uint i=0;i<16;i++){
-    \\    uint e=i*32+lane;
-    \\    float v=e<n?logits[size_t(t)*n+e]:0.f;
-    \\    float key=e<n?(BIAS_ON_LOGITS?v:1.f/(1.f+precise::exp(-v)))+bias[e]:-INFINITY;
-    \\    keys[i]=isnan(key)?INFINITY:key;
-    \\}
-    \\uint selected=0,used=0;
-    \\for(uint k=0;k<topk;k++){
-    \\    float best=-INFINITY;
-    \\    #pragma unroll
-    \\    for(uint i=0;i<16;i++) best=max(best,keys[i]);
-    \\    float peak=simd_max(best);
-    \\    // An explicit mask distinguishes a live -inf from a consumed key.
-    \\    uint matches=0;
-    \\    #pragma unroll
-    \\    for(uint i=0;i<16;i++) if(keys[i]==peak) matches|=1u<<i;
-    \\    uint winner=simd_min(min(n,32u*ctz(matches&~used)+lane));
-    \\    if(lane==(winner&31)) used|=1u<<(winner/32);
-    \\    #pragma unroll
-    \\    for(uint i=0;i<16;i++) if(winner==i*32+lane) keys[i]=-INFINITY;
-    \\    if(lane==k) selected=winner;
-    \\}
-    \\// One lane per rank. Preserve the serial normalization order.
-    \\float score=1.f/(1.f+precise::exp(-logits[size_t(t)*n+selected]));
-    \\float sum=0;
-    \\for(uint k=0;k<topk;k++) sum+=simd_shuffle(score,ushort(k));
-    \\if(lane<topk){
-    \\    ids[size_t(t)*topk+lane]=selected;
-    \\    weights[size_t(t)*topk+lane]=score/sum*as_type<float>(ROUTED_SCALE);
-    \\}
-;
-
-pub const expert_source =
-    \\uint lane=thread_index_in_simdgroup,col=2*threadgroup_position_in_grid.x;
-    \\uint slot=threadgroup_position_in_grid.y;
-    \\uint K=x_shape[1],N=w_shape[1],blocks=K/32;
-    \\bool fuse=UP;
-    \\size_t base=size_t(ids[slot])*N;
-    \\size_t bank=base*(K/2);
-    \\size_t a=size_t(fuse?slot/uint(TOPK):slot)*K;
-    \\size_t dst=size_t(slot)*N;
-++ "\n" ++ lossless.decodeBody("exponent[c]=scales[(base+row)*blocks+b+lane];");
-
-// 256 threads per token, up to 8 columns/thread (D <= 2048, covering Nano 768 and Flash 1536).
-// When TOPK == 0, `values` is already weighted/mixed [tokens, D] (e.g. from MXFP4 NAX prefill).
-pub const mix_source =
-    \\uint lane=thread_index_in_simdgroup,sg=simdgroup_index_in_threadgroup;
-    \\size_t t=threadgroup_position_in_grid.y, d=D/4, topk=TOPK;
-    \\const device float4* src=reinterpret_cast<const device float4*>(values);
-    \\const device bfloat4* scale=reinterpret_cast<const device bfloat4*>(norm);
-    \\device bfloat4* dst=reinterpret_cast<device bfloat4*>(out);
-    \\threadgroup float partial[8];
-    \\bfloat4 v[2];
-    \\uint base=sg*32+lane;
-    \\float ss=0;
-    \\#pragma unroll
-    \\for(uint i=0;i<2;i++) {
-    \\    uint c=base+i*256;
-    \\    float4 sum=0;
-    \\    if(c<d) {
-    \\        if(TOPK==0) sum=src[t*d+c];
-    \\        else {
-    \\            #pragma clang loop unroll_count(10)
-    \\            for(uint k=0;k<uint(TOPK);k++) sum=fma(weights[t*topk+k],src[(t*topk+k)*d+c],sum);
-    \\        }
-    \\    }
-    \\    v[i]=bfloat4(sum);
-    \\    float4 x=float4(v[i]);
-    \\    ss+=dot(x,x);
-    \\}
-    \\float subtotal=simd_sum(ss);
-    \\if(!lane) partial[sg]=subtotal;
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\float total=simd_sum(lane<8 ? partial[lane] : 0.f);
-    \\float inv=precise::rsqrt(total/float(D)+eps[0]);
-    \\#pragma clang loop unroll(full)
-    \\for(uint i=0;i<2;i++) {
-    \\    uint c=base+i*256;
-    \\    if(c<d) {
-    \\        bfloat4 raw=bfloat4(float4(bfloat4(float4(v[i])*inv))*float4(scale[c]));
-    \\        dst[t*d+c]=ROTATE ? rotate_bf16(raw,c*4,lane) : raw;
-    \\    }
-    \\}
-;
-pub const specs: []const mlp.custom.KernelSpec = &.{
-    .{ .name = "sushi_m5_router", .source = router_source, .inputs = &.{ input("logits", .float32), input("bias", .float32) }, .outputs = &.{ output("ids", .uint32), output("weights", .float32) }, .params = &.{
-        .{ .name = "NUM_EXPERTS", .kind = .fc_int },
-        .{ .name = "TOPK", .kind = .fc_int },
-        .{ .name = "ROUTED_SCALE", .kind = .fc_int },
-        .{ .name = "BIAS_ON_LOGITS", .kind = .fc_bool },
-    } },
-    .{ .name = "sushi_m5_expert", .source = expert_source, .header = lossless.fp4_header, .inputs = &.{ input("x", .float32), input("w", .uint8), input("scales", .uint8), input("ids", .uint32) }, .outputs = &.{output("out", .float32)}, .params = &.{
-        .{ .name = "TOPK", .kind = .fc_int },
-        .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) },
-        .{ .name = "UP", .kind = .fc_bool },
-    } },
-    .{ .header = mlp.rotation_header, .name = "sushi_m5_mix_norm", .source = mix_source, .inputs = &.{ input("values", .float32), input("weights", .float32), input("norm", .bfloat16), input("eps", .float32) }, .outputs = &.{output("out", .bfloat16)}, .params = &.{
-        .{ .name = "ROTATE", .kind = .fc_bool },
-        .{ .name = "D", .kind = .fc_int },
-        .{ .name = "TOPK", .kind = .fc_int },
-    } },
-    .{ .name = "sushi_m5_gate_logits", .source = gate_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16) }, .outputs = &.{output("logits", .float32)}, .params = &.{} },
-    .{ .name = "sushi_m5_gate_logits_mma", .source = gate_mma_source, .inputs = &.{ input("shortcut", .bfloat16), input("gate", .bfloat16) }, .outputs = &.{output("logits", .float32)}, .params = &.{} },
-};
+const msl = @import("msl.zig").moe;
+pub const gate_source = msl.gate_source;
+pub const gate_mma_source = msl.gate_mma_source;
+pub const router_source = msl.router_source;
+pub const expert_source = msl.expert_source;
+pub const mix_source = msl.mix_source;
+pub const specs = msl.specs;
 
 pub const Bank = @import("mistral5_weights.zig").Bank;
 pub const Weights = struct {

@@ -13,7 +13,7 @@ pub const mlx_arm = false;
 pub const reads_out_last_row_only = true;
 
 pub fn prepare(_: Allocator, config: *ModelConfig, _: []const u8) !void {
-    const c = config.mistral5 orelse return error.MissingMistral5Config;
+    const c = @import("mistral5_config.zig").Config.ofPtr(config) orelse return error.MissingMistral5Config;
     config.expert_streaming = false;
     config.stream_mtp_head = c.mtp != null;
 }
@@ -40,12 +40,12 @@ pub fn prompt(a: Allocator, dir: []const u8) ![]u32 {
 }
 
 pub fn weightsOutsideRegions(xfm: *Trunk) !usize {
-    const model = xfm.arch_state.mistral5.model orelse return error.Mistral5ModelMissing;
+    const model = @import("mistral5_state.zig").ofConst(xfm).model orelse return error.Mistral5ModelMissing;
     return util.weightsMapOutsideRegions(&model.storage);
 }
 
 pub fn headLoaded(xfm: *Trunk) bool {
-    const model = xfm.arch_state.mistral5.model orelse return false;
+    const model = @import("mistral5_state.zig").ofConst(xfm).model orelse return false;
     return model.mtp_enabled;
 }
 

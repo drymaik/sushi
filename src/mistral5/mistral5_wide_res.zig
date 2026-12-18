@@ -2,7 +2,6 @@
 //! (matching `wide_residual.py` and `_all_reduce_wide_residual_cutedsl.py`).
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const custom = @import("../tensor/metallib_custom.zig");
 const Arr = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
 const kernel = mlp.kernel;
@@ -47,147 +46,10 @@ pub fn readCpu(x: []const f32, logits: [3]f32, weight: []const f32, eps: f32, ou
     for (out, weight) |*v, w| v.* = mlp.bf(v.* * inv * mlp.bf(w));
 }
 
-pub const write_source =
-    \\const size_t i = size_t(thread_position_in_grid.x);
-    \\const size_t d = size_t(D);
-    \\const float mf = as_type<float>(MAX_FORGET);
-    \\float w[3], r[3];
-    \\#pragma clang loop unroll(full)
-    \\for (uint s=0; s<3; ++s) {
-    \\  w[s] = 2.f / (1.f + metal::precise::exp(-wr[s]));
-    \\  r[s] = fma(-mf, 1.f / (1.f + metal::precise::exp(ret[s])), 1.f);
-    \\}
-    \\if ((D & 3) == 0) {
-    \\  const size_t d4 = d / 4;
-    \\  const size_t base4 = (i / d4) * (3 * d4) + (i % d4);
-    \\  float4 u = float4(reinterpret_cast<const device bfloat4*>(update)[i]);
-    \\  if (EXTRA) u += float4(reinterpret_cast<const device bfloat4*>(extra)[i]);
-    \\  device float4* s4 = reinterpret_cast<device float4*>(streams);
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint s=0; s<3; ++s) {
-    \\    size_t j = base4 + size_t(s)*d4;
-    \\    s4[j] = fma(u, float4(w[s]), s4[j]*float4(r[s]));
-    \\  }
-    \\} else {
-    \\  const size_t base = (i / d) * (3 * d) + (i % d);
-    \\  float u = float(update[i]);
-    \\  if (EXTRA) u += float(extra[i]);
-    \\  for (uint s=0; s<3; ++s) {
-    \\    size_t j = base + size_t(s)*d;
-    \\    streams[j] = fma(u,w[s],streams[j]*r[s]);
-    \\  }
-    \\}
-;
-
-// Both readers share the same FP32 stream loads and round each mixed activation to BF16 before RMSNorm.
-// Dual reads overlap both norm loads with the mix. The shape check bounds all
-// element offsets to 32 bits, keeping the extra live weights below the next register tier.
-pub const read_source =
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint tid = thread_position_in_threadgroup.x;
-    \\const uint sg = simdgroup_index_in_threadgroup;
-    \\const size_t row = size_t(threadgroup_position_in_grid.x);
-    \\const size_t d = size_t(D);
-    \\threadgroup float2 partial[16];
-    \\float2 g[3];
-    \\for (uint s=0; s<3; ++s) {
-    \\  g[s].x = 1.f / (1.f + metal::precise::exp(-logits[s]));
-    \\  g[s].y = DUAL ? (1.f / (1.f + metal::precise::exp(-logits2[s]))) : 0.f;
-    \\}
-    \\const uint threads = D>4096 ? 512 : 256;
-    \\const size_t d4 = d / 4;
-    \\bfloat4 mixed_x[4], mixed_y[4], wx[4], wy[4];
-    \\bfloat2 mixed[16];
-    \\float2 ss = float2(0.f);
-    \\if ((D & 3) == 0) {
-    \\  const device float4* s4 = reinterpret_cast<const device float4*>(streams);
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint j=0; j<4; ++j) {
-    \\    uint i = tid + j*threads;
-    \\    if (i >= d4) continue;
-    \\    if (DUAL || ROTATE0) {
-    \\      wx[j] = reinterpret_cast<const device bfloat4*>(weight)[i];
-    \\      if (DUAL) wy[j] = reinterpret_cast<const device bfloat4*>(weight2)[i];
-    \\    }
-    \\    float4 mx = 0.f, my = 0.f;
-    \\    #pragma clang loop unroll(full)
-    \\    for (uint s=0; s<3; ++s) {
-    \\      const size_t idx = (3*row+s)*d4+i;
-    \\      float4 v = s4[uint(idx)];
-    \\      mx = fma(float4(g[s].x),v,mx);
-    \\      if (DUAL) my = fma(float4(g[s].y),v,my);
-    \\    }
-    \\    mixed_x[j] = bfloat4(mx);
-    \\    float4 fx = float4(mixed_x[j]);
-    \\    ss.x += dot(fx,fx);
-    \\    if (DUAL) {
-    \\      mixed_y[j] = bfloat4(my);
-    \\      float4 fy = float4(mixed_y[j]);
-    \\      ss.y += dot(fy,fy);
-    \\    }
-    \\  }
-    \\} else {
-    \\  #pragma unroll
-    \\  for (uint j=0; j<16; ++j) {
-    \\    uint i = tid + j*threads;
-    \\    if (i >= uint(D)) continue;
-    \\    float2 m = float2(0.f);
-    \\    for (uint s=0; s<3; ++s) m = fma(g[s],float2(streams[(3*row+s)*d+i]),m);
-    \\    bfloat16_t bx = bfloat16_t(m.x);
-    \\    bfloat16_t by = DUAL ? bfloat16_t(m.y) : bfloat16_t(0.f);
-    \\    mixed[j] = bfloat2(bx,by);
-    \\    float2 mf = float2(float(bx), float(by));
-    \\    ss = fma(mf,mf,ss);
-    \\  }
-    \\}
-    \\ss = simd_sum(ss);
-    \\if (!lane) partial[sg] = ss;
-    \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\ss = simd_sum(lane < threads/32 ? partial[lane] : float2(0.f));
-    \\float2 inv = metal::precise::rsqrt(ss/float(D)+float2(as_type<float>(EPS),as_type<float>(EPS2)));
-    \\if ((D & 3) == 0) {
-    \\  device bfloat4* out4 = reinterpret_cast<device bfloat4*>(out);
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint j=0; j<4; ++j) {
-    \\    uint i = tid + j*threads;
-    \\    if (i >= d4) continue;
-    \\    float4 w = float4((DUAL || ROTATE0) ? wx[j] : reinterpret_cast<const device bfloat4*>(weight)[i]);
-    \\    const size_t dst = row*d4+i;
-    \\    bfloat4 x = bfloat4(float4(mixed_x[j])*inv.x*w);
-    \\    out4[uint(dst)] = ROTATE0 ? rotate_bf16(x, i*4, lane) : x;
-    \\    if (DUAL) {
-    \\      float4 w2 = float4(wy[j]);
-    \\      bfloat4 y = bfloat4(float4(mixed_y[j])*inv.y*w2);
-    \\      out4[uint((row+size_t(streams_shape[0]))*d4+i)] = ROTATE1 ? rotate_bf16(y, i*4, lane) : y;
-    \\    }
-    \\  }
-    \\} else {
-    \\  #pragma unroll
-    \\  for (uint j=0; j<16; ++j) {
-    \\    uint i = tid + j*threads;
-    \\    if (i >= uint(D)) continue;
-    \\    float2 y = float2(mixed[j]) * inv;
-    \\    out[row*d+i] = bfloat16_t(y.x*float(weight[i]));
-    \\    if (DUAL) out[(row+size_t(streams_shape[0]))*d+i] = bfloat16_t(y.y*float(weight2[i]));
-    \\  }
-    \\}
-;
-
-pub const specs = [_]custom.KernelSpec{
-    .{ .name = "sushi_mistral5_wide_write", .source = write_source, .inputs = &.{
-        .{ .name = "update", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "extra", .ty = .{ .fixed = .bfloat16 } },
-        .{ .name = "wr", .ty = .{ .fixed = .float32 } },      .{ .name = "ret", .ty = .{ .fixed = .float32 } },
-    }, .outputs = &.{.{ .name = "streams", .ty = .{ .fixed = .float32 } }}, .params = &.{
-        .{ .name = "D", .kind = .fc_int },
-        .{ .name = "MAX_FORGET", .kind = .fc_int, .default_int = @bitCast(@as(f32, 0.1)) },
-        .{ .name = "EXTRA", .kind = .fc_bool },
-    } },
-    .{ .header = mlp.rotation_header, .name = "sushi_mistral5_wide_read", .source = read_source, .inputs = &.{
-        .{ .name = "streams", .ty = .{ .fixed = .float32 } },  .{ .name = "logits", .ty = .{ .fixed = .float32 } },
-        .{ .name = "weight", .ty = .{ .fixed = .bfloat16 } },  .{ .name = "logits2", .ty = .{ .fixed = .float32 } },
-        .{ .name = "weight2", .ty = .{ .fixed = .bfloat16 } },
-    }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "ROTATE0", .kind = .fc_bool }, .{ .name = "ROTATE1", .kind = .fc_bool }, .{ .name = "D", .kind = .fc_int }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "EPS2", .kind = .fc_int }, .{ .name = "DUAL", .kind = .fc_bool } } },
-};
+const msl = @import("msl.zig").wide_res;
+pub const write_source = msl.write_source;
+pub const read_source = msl.read_source;
+pub const specs = msl.specs;
 
 fn shape(x: Arr) ![2]c_int {
     const sh = api.getShape(x);

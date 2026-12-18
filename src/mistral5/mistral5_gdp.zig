@@ -1,7 +1,6 @@
 //! Separate or packed BF16 projections. K, V and beta are head-major.
 const std = @import("std");
 const api = @import("../tensor/api.zig");
-const custom = @import("../tensor/metallib_custom.zig");
 
 const Arr = api.Arr;
 const mlp = @import("mistral5_mlp.zig");
@@ -160,162 +159,11 @@ pub fn rowCpu(state: *[heads][dv][dk]f32, history: *[3][channels]f32, x: *const 
 }
 
 // Each SIMD group owns 128 contiguous channels, exactly one Q/K vector or two V vectors.
-pub const conv_source =
-    \\const uint c = thread_position_in_grid.x * 4;
-    \\const uint q_dim = uint(HEADS) * 128u;
-    \\const uint qk_dim = 4u * q_dim;
-    \\const size_t ch = size_t(HEADS) * 704u;
-    \\const uint k_dim = 3u * q_dim;
-    \\const uint v_dim = uint(HEADS) * 192u;
-    \\const device bfloat16_t* src = PACKED || c < q_dim ? q : (c < qk_dim ? k : v);
-    \\const size_t src_stride = PACKED ? size_t(HEADS)*772u : c < q_dim ? q_dim : (c < qk_dim ? k_dim : v_dim);
-    \\const size_t src_col = PACKED || c < q_dim ? c : (c < qk_dim ? c - q_dim : c - qk_dim);
-    \\device float4* history = reinterpret_cast<device float4*>(hist);
-    \\float4 p[3], w[4];
-    \\for (uint r=0; r<3; ++r) p[r] = COLD ? float4(0.f) : history[(r*ch+c)/4];
-    \\for (uint j=0; j<4; ++j) {
-    \\  float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[c+j]);
-    \\  for (uint r=0; r<4; ++r) w[r][j] = taps[r];
-    \\}
-    \\for (int t=0; t<q_shape[0]; ++t) {
-    \\  const size_t row_in = size_t(t)*src_stride + src_col;
-    \\  float4 x = float4(*reinterpret_cast<const device bfloat4*>(src+row_in));
-    \\  float4 y = fma(x,w[3],fma(p[2],w[2],fma(p[1],w[1],p[0]*w[0])));
-    \\  p[0]=p[1]; p[1]=p[2]; p[2]=x;
-    \\  y *= 1.f/(1.f+metal::precise::exp(-y));
-    \\  if (c<qk_dim) {
-    \\    float scale = c<q_dim ? 0.08838834764831845f : 1.f;
-    \\    y *= scale * metal::precise::rsqrt(simd_sum(dot(y,y))+1.e-6f);
-    \\  }
-    \\  const size_t row_out = size_t(t)*ch + c;
-    \\  *reinterpret_cast<device float4*>(z+row_out)=y;
-    \\}
-    \\for (uint r=0; r<3; ++r)
-    \\  history[(r*ch+c)/4]=p[r];
-;
-
-// One SIMD group per state row. Prefill keeps the row
-// in registers across the entire chunk, with no scratch for expanded GDN steps.
-pub const step_source =
-    \\const uint lane = thread_index_in_simdgroup;
-    \\const uint i = thread_position_in_grid.x / 32;
-    \\const uint head = i/64;
-    \\const uint h_cnt = uint(HEADS);
-    \\const size_t q_dim = size_t(h_cnt) * 128u;
-    \\const size_t qk_dim = 4u * q_dim;
-    \\const size_t ch = size_t(h_cnt) * 704u;
-    \\const size_t out_dim = size_t(h_cnt) * 64u;
-    \\device float4* state4 = reinterpret_cast<device float4*>(state);
-    \\const device float4* z4 = reinterpret_cast<const device float4*>(z);
-    \\float4 s = COLD ? float4(0.f) : state4[i*32+lane];
-    \\const float rate = -metal::precise::exp(alog[head]);
-    \\for (int t=0; t<z_shape[0]; ++t) {
-    \\  const size_t base = size_t(t)*ch;
-    \\  float x = float(decay[(PACKED ? size_t(t)*772u+768u : size_t(t))*h_cnt+head]) + bias[head];
-    \\  float g = rate * (x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
-    \\  if (BOUNDED) g = max(g,as_type<float>(LOWER));
-    \\  s *= metal::precise::exp(g);
-    \\  #pragma clang loop unroll(full)
-    \\  for (uint h=0; h<3; ++h) {
-    \\    uint u = head*3+h;
-    \\    float4 key = z4[(base+q_dim)/4+32u*u+lane];
-    \\    float v = z[base+qk_dim+size_t(64u*u)+(i%64)];
-    \\    float b = 1.f/(1.f+metal::precise::exp(-float(beta[(PACKED ? size_t(t)*772u+769u : size_t(t)*3u)*h_cnt+u])));
-    \\    float delta = (v-simd_sum(dot(s,key)))*b;
-    \\    s = fma(key,float4(delta),s);
-    \\  }
-    \\  float4 q = z4[base/4+32u*head+lane];
-    \\  float y = simd_sum(dot(s,q));
-    \\  if (!lane) result[size_t(t)*out_dim+i]=y;
-    \\}
-    \\state4[i*32+lane]=s;
-;
-
-pub const gate_source =
-    \\const size_t c = thread_position_in_grid.x;
-    \\const size_t row = thread_position_in_grid.y;
-    \\const size_t i = row*size_t(HEADS)*32u+c;
-    \\const size_t off = PACKED ? (row*386u+352u)*size_t(HEADS)+c : i;
-    \\float2 g = float2(reinterpret_cast<const device bfloat2*>(wo_gate)[off]);
-    \\g *= 1.f/(1.f+metal::precise::exp(-g));
-    \\float2 y = reinterpret_cast<const device float2*>(result)[i];
-    \\if (!BEFORE) y *= g;
-    \\y *= metal::precise::rsqrt(simd_sum(dot(y,y))/64.f + as_type<float>(EPS));
-    \\y *= float2(reinterpret_cast<const device bfloat2*>(weight)[c]);
-    \\if (BEFORE) y *= g;
-    \\reinterpret_cast<device bfloat2*>(out)[i]=bfloat2(y);
-;
-
-pub const specs = [_]custom.KernelSpec{
-    .{ .name = "sushi_mistral5_gdp_conv", .source = conv_source, .inputs = &.{
-        .{ .name = "q", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "k", .ty = .{ .fixed = .bfloat16 } },
-        .{ .name = "v", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "filter", .ty = .{ .fixed = .bfloat16 } },
-    }, .outputs = &.{ .{ .name = "hist", .ty = .{ .fixed = .float32 } }, .{ .name = "z", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "PACKED", .kind = .fc_bool } } },
-    .{ .name = "sushi_mistral5_gdp_step", .source = step_source, .inputs = &.{
-        .{ .name = "z", .ty = .{ .fixed = .float32 } },    .{ .name = "decay", .ty = .{ .fixed = .bfloat16 } }, .{ .name = "beta", .ty = .{ .fixed = .bfloat16 } },
-        .{ .name = "alog", .ty = .{ .fixed = .float32 } }, .{ .name = "bias", .ty = .{ .fixed = .float32 } },
-    }, .outputs = &.{ .{ .name = "state", .ty = .{ .fixed = .float32 } }, .{ .name = "result", .ty = .{ .fixed = .float32 } } }, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int }, .{ .name = "PACKED", .kind = .fc_bool } } },
-    .{ .name = "sushi_mistral5_gdp_gate", .source = gate_source, .inputs = &.{
-        .{ .name = "result", .ty = .{ .fixed = .float32 } },  .{ .name = "wo_gate", .ty = .{ .fixed = .bfloat16 } },
-        .{ .name = "weight", .ty = .{ .fixed = .bfloat16 } },
-    }, .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .bfloat16 } }}, .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "BEFORE", .kind = .fc_bool }, .{ .name = "EPS", .kind = .fc_int }, .{ .name = "PACKED", .kind = .fc_bool } } },
-    // Eight SIMD groups share one head's normalized Q, three K and three V vectors.
-    // Only the first tile writes the next history. All tiles read the same old rows.
-    .{
-        .name = "sushi_m5_gdp_step1",
-        .inputs = &.{ mlp.input("packed_in", .bfloat16), mlp.input("filter", .bfloat16), mlp.input("hist", .float32), mlp.input("alog", .float32), mlp.input("bias", .float32) },
-        .outputs = &.{ mlp.output("state", .float32), mlp.output("result", .float32), mlp.output("next_hist", .float32) },
-        .params = &.{ .{ .name = "HEADS", .kind = .fc_int }, .{ .name = "COLD", .kind = .fc_bool }, .{ .name = "BOUNDED", .kind = .fc_bool }, .{ .name = "LOWER", .kind = .fc_int } },
-        .source =
-        \\const uint tid = thread_position_in_threadgroup.x;
-        \\const uint lane = tid%32, sg = tid/32;
-        \\const uint tg = threadgroup_position_in_grid.x;
-        \\const uint head = tg/8, row = (tg%8)*8+sg;
-        \\const uint H = uint(HEADS), stride = H*176;
-        \\threadgroup float4 vec[176];
-        \\if (tid < 176) {
-        \\  uint c = tid<32 ? head*32+tid : tid<128 ? H*32+head*96+tid-32 : H*128+head*48+tid-128;
-        \\  const device float4* old = reinterpret_cast<const device float4*>(hist);
-        \\  float4 a = COLD ? float4(0) : old[c];
-        \\  float4 b = COLD ? float4(0) : old[c+stride];
-        \\  float4 d = COLD ? float4(0) : old[c+2*stride];
-        \\  float4 x = float4(reinterpret_cast<const device bfloat4*>(packed_in)[c]);
-        \\  if (tg%8==0) {
-        \\    device float4* dst = reinterpret_cast<device float4*>(next_hist);
-        \\    dst[c]=b; dst[c+stride]=d; dst[c+2*stride]=x;
-        \\  }
-        \\  float4 w[4];
-        \\  for (uint j=0;j<4;++j) {
-        \\    float4 taps = float4(reinterpret_cast<const device bfloat4*>(filter)[4*c+j]);
-        \\    for (uint r=0;r<4;++r) w[r][j]=taps[r];
-        \\  }
-        \\  float4 y = fma(x,w[3],fma(d,w[2],fma(b,w[1],a*w[0])));
-        \\  y *= 1.f/(1.f+metal::precise::exp(-y));
-        \\  if (tid<128) y *= (tid<32 ? 0.08838834764831845f : 1.f)*metal::precise::rsqrt(simd_sum(dot(y,y))+1.e-6f);
-        \\  vec[tid]=y;
-        \\}
-        \\const uint i = head*64+row;
-        \\device float4* state4 = reinterpret_cast<device float4*>(state);
-        \\float4 s = COLD ? float4(0.f) : state4[i*32+lane];
-        \\float x = float(packed_in[768*H+head])+bias[head];
-        \\float g = -metal::precise::exp(alog[head])*(x>20.f ? x : metal::precise::log(1.f+metal::precise::exp(x)));
-        \\if (BOUNDED) g = max(g,as_type<float>(LOWER));
-        \\s *= metal::precise::exp(g);
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\#pragma clang loop unroll(full)
-        \\for (uint h=0;h<3;++h) {
-        \\  float4 key = vec[32*(h+1)+lane];
-        \\  float v = vec[128+16*h+row/4][row%4];
-        \\  float b = 1.f/(1.f+metal::precise::exp(-float(packed_in[769*H+3*head+h])));
-        \\  float delta = (v-simd_sum(dot(s,key)))*b;
-        \\  s = fma(key,float4(delta),s);
-        \\}
-        \\state4[i*32+lane]=s;
-        \\float y = simd_sum(dot(s,vec[lane]));
-        \\if (!lane) result[i]=y;
-        ,
-    },
-};
+const msl = @import("msl.zig").gdp;
+pub const conv_source = msl.conv_source;
+pub const step_source = msl.step_source;
+pub const gate_source = msl.gate_source;
+pub const specs = msl.specs;
 
 pub const Cache = struct {
     state: Arr = api.none,

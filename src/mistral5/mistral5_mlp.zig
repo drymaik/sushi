@@ -57,76 +57,10 @@ pub fn linear(x: A, w: A) !A {
     return core.handle(try mm.matmul(a, wt));
 }
 
-// Extend the packed Fast8 signs through the widest dense FFN.
-const extra_signs = blk: {
-    @setEvalBranchQuota(1000000);
-    var words: [(16896 - 8192) / 32 * 12]u8 = undefined;
-    for (0..words.len / 12) |i| {
-        var bits: u32 = 0;
-        for (0..32) |j| {
-            var rng = std.Random.SplitMix64.init(8192 + i * 32 + j);
-            bits |= @as(u32, @intCast(rng.next() & 1)) << @intCast(j);
-        }
-        _ = std.fmt.bufPrint(words[i * 12 ..][0..12], "0x{x:0>8}u,", .{bits}) catch unreachable;
-    }
-    break :blk words;
-};
-
-// Match the BF16 store/load boundary of the separate Fast8 dispatch.
-pub const rotation_header = if (custom.is_codegen) @import("../fast8_dense.zig").HAD128_HEADER ++ "\nconstant uint extra_signs[] = {" ++ extra_signs ++ "};\n" ++
-    \\static inline bfloat4 rotate_bf16(bfloat4 raw, uint col, ushort lane) {
-    \\  float4 v;
-    \\  if (col < 16896u) {
-    \\    uint bits = (col < 8192u ? fast8_signs[col >> 5] : extra_signs[(col-8192u) >> 5]) >> (col & 31u);
-    \\    ushort4 signs = (ushort4(bits) << ushort4(15,14,13,12)) & ushort4(0x8000);
-    \\    v = float4(as_type<bfloat4>(as_type<ushort4>(raw) ^ signs));
-    \\  } else {
-    \\    v = float4(raw);
-    \\    #pragma unroll
-    \\    for (uint i=0; i<4; ++i) v[i] *= sm64_sign_f32(col+i);
-    \\  }
-    \\  return bfloat4(fwht128_f32(v, lane));
-    \\}
-else "";
-
-pub const activation_source =
-    \\const uint i = thread_position_in_grid.x;
-    \\const float sc = as_type<float>(CLAMP);
-    \\if (ROTATE) {
-    \\  const uint off = thread_position_in_grid.y * threads_per_grid.x + i;
-    \\  float4 v = float4(reinterpret_cast<const device bfloat4*>(x)[off]);
-    \\  float4 c = sc * precise::tanh(v / sc);
-    \\  bfloat4 raw = bfloat4(select(c*c, float4(0.f), c < 0.f));
-    \\  reinterpret_cast<device bfloat4*>(out)[off] = rotate_bf16(raw, i*4, thread_index_in_simdgroup);
-    \\} else {
-    \\  const float c = sc * precise::tanh(float(x[i]) / sc);
-    \\  out[i] = bfloat16_t(c < 0.0f ? 0.0f : c*c);
-    \\}
-;
-pub const specs: []const custom.KernelSpec = &.{
-    .{
-        .header = rotation_header,
-        .name = "sushi_m5_relu2",
-        .source = activation_source,
-        .inputs = &.{input("x", .bfloat16)},
-        .outputs = &.{output("out", .bfloat16)},
-        .params = &.{ .{ .name = "ROTATE", .kind = .fc_bool }, .{ .name = "CLAMP", .kind = .fc_int, .default_int = @bitCast(@as(f32, 16.0)) } },
-    },
-    .{
-        .name = "sushi_m5_split_qkv",
-        .inputs = &.{input("x", .bfloat16)},
-        .outputs = &.{ output("q", .bfloat16), output("k", .bfloat16), output("v", .bfloat16) },
-        .params = &.{.{ .name = "Q4", .kind = .fc_int }},
-        .source =
-        \\const uint c = thread_position_in_grid.x;
-        \\const size_t t = thread_position_in_grid.y;
-        \\const ushort4 value = reinterpret_cast<const device ushort4*>(x)[t*(Q4+128)+c];
-        \\if (c < uint(Q4)) reinterpret_cast<device ushort4*>(q)[t*Q4+c] = value;
-        \\else if (c < uint(Q4)+64) reinterpret_cast<device ushort4*>(k)[t*64+c-Q4] = value;
-        \\else reinterpret_cast<device ushort4*>(v)[t*64+c-Q4-64] = value;
-        ,
-    },
-};
+const msl = @import("msl.zig").mlp;
+pub const rotation_header = msl.rotation_header;
+pub const activation_source = msl.activation_source;
+pub const specs = msl.specs;
 
 pub fn splitQkv(x: A) ![3]A {
     const shape = api.getShape(x);
