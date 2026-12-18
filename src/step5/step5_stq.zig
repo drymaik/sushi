@@ -107,7 +107,7 @@ pub fn applyStored(o: *Ops, x: Arr, b: Bank) !Arr {
 
 /// Loads `<base>.{trellis,suh,svh}` as a trellis bank when present, else null.
 pub fn load(w: *const model_weights.Weights, base: []const u8, dec: ?exl3.format.Decode, owned: *std.ArrayList(Arr), gpa: std.mem.Allocator, s: api.Stream) !?Bank {
-    const load_s = if (s.ctx == null and api.engine.active) api.stream() else s;
+    const load_s = if (s.ctx == null and api.engine.isActive()) api.stream() else s;
     const t = (try trunk_stq.load(w, base, dec, owned, gpa, load_s)) orelse return null;
     return .{ .w = t.w, .suh = t.s, .svh = t.b, .dec = dec.? };
 }
@@ -240,7 +240,7 @@ test "step5 stq: loadExperts refuses pack-order .trellis tensor by name" {
 
 test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token ID" {
     try api.requireGpu();
-    const was = api.engine.enabled;
+    const was = api.engine.isEnabled();
     api.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     const scope = api.enter(api.stream());
@@ -330,93 +330,6 @@ test "step5 stq: EmbedGather enforces vocab % 128 == 0 and rejects any OOB token
     try testing.expectEqual(gather.bytes() + expected_cache, cached.bytes());
 }
 
-test "step5 stq: step5_embed.Gather uses shared butterfly Hadamard rowFromId with parity and eliminates duplicate embed PSOs" {
-    const step5_embed = @import("step5_embed.zig");
-    const step5_metallib = @import("metallib.zig");
-
-    // Live Drift #1: Step-5 shares `exl3.stq_embed.Gather` and has zero duplicate `step5_embed_*` PSOs.
-    try testing.expect(step5_embed.Gather == exl3.stq_embed.Gather);
-    try testing.expect(std.mem.indexOf(u8, step5_embed.ROW_FROM_ID_SOURCE, "metal::popcount") != null);
-    for (step5_metallib.specs) |sp| {
-        try testing.expect(!std.mem.startsWith(u8, sp.name, "step5_embed_"));
-    }
-
-    try api.requireGpu();
-    const step5_held = @import("step5_held.zig");
-    const test_support = @import("../test_support.zig");
-    step5_held.releaseHeld();
-    const was = api.engine.enabled;
-    defer test_support.restoreEngine(was);
-    api.engine.enabled = true;
-    defer {
-        api.engine.close();
-        api.engine.trim();
-    }
-
-    const es = api.stream();
-    const scope = api.enter(es);
-    defer scope.end();
-
-    const a = testing.allocator;
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    var prng = std.Random.DefaultPrng.init(0x57e5e4b);
-    const dim: usize = 256;
-    const vocab: usize = 512;
-    const tb = try exl3.trunk.TestBank.init(arena.allocator(), prng.random(), dim, vocab, 64);
-    const tensors = try tb.tensors();
-    defer for (tensors) |arr| {
-        api.free(arr);
-    };
-
-    var o: Ops = .{ .s = es };
-    defer o.deinit();
-    const w = try o.reshape(tensors[0], &.{ 1, @intCast(dim / 16), @intCast(vocab / 16), 64 });
-    const suh = try o.reshape(tensors[1], &.{ 1, @intCast(dim) });
-    const svh = try o.reshape(tensors[2], &.{ 1, @intCast(vocab) });
-    const dec = exl3.format.Decode.tabled(.spec1, .w15);
-    const bank: Bank = .{ .w = w, .suh = suh, .svh = svh, .dec = dec };
-
-    var host = try EmbedGather.of(a, bank);
-    defer host.deinit(a);
-    const gpu: step5_embed.Gather = .{ .bank = bank };
-
-    const ids = [_]u32{ 0, 1, 63, 127, 128, 129, 255, 384, 511 };
-    const host_out = try a.alloc(f32, ids.len * dim);
-    defer a.free(host_out);
-    try host.rows(a, &ids, host_out);
-
-    const gpu_rows_arr = try o.own(try gpu.rows(a, es, &ids));
-    const gpu_rows = (try api.data(f32, gpu_rows_arr))[0 .. ids.len * dim];
-    try testing.expectEqualSlices(u32, @ptrCast(host_out), @ptrCast(gpu_rows));
-
-    // Verify fused single-token in-register Hadamard `rowFromId` matches `Gather.rows` across block boundaries
-    // (exercising both uint32 cast and int32 same-dtype short-circuit).
-    for (ids, 0..) |tid, idx| {
-        var ro: Ops = .{ .s = es };
-        defer ro.deinit();
-        const id_arr = if (idx % 2 == 0)
-            try ro.own(try api.newData(&[_]u32{tid}, &.{1}, .uint32))
-        else
-            try ro.own(try api.newData(&[_]i32{@intCast(tid)}, &.{1}, .int32));
-        const got_arr = try ro.own(try gpu.rowFromId(es, id_arr));
-        const got = (try api.data(f32, got_arr))[0..dim];
-        const want = host_out[idx * dim ..][0..dim];
-        var max_diff: f32 = 0;
-        for (want, got) |wv, gv| {
-            const d = @abs(wv - gv);
-            if (d > max_diff) max_diff = d;
-        }
-        try testing.expect(max_diff < 1e-4);
-    }
-
-    // Wrong scale dtype and OOB token ID must be rejected upfront on GPU Gather too.
-    const bad_suh_f32 = try o.zeros(&.{ 1, @intCast(dim) }, .float32);
-    const bad_gpu: step5_embed.Gather = .{ .bank = .{ .w = w, .suh = bad_suh_f32, .svh = svh, .dec = dec } };
-    try testing.expectError(error.BadExl3Shape, bad_gpu.rows(a, es, &.{0}));
-    try testing.expectError(error.TokenOutOfRange, gpu.rows(a, es, &.{ 0, vocab }));
-}
-
 test "step5 stq: routedAs rejects non-whole swiglu limit" {
     const s = api.nonGpuStream();
     const dec = (try parseQuantText(testing.allocator,
@@ -441,13 +354,12 @@ test "step5 stq: routedAs rejects non-whole swiglu limit" {
 
 test "step5 router: rows=1 and rows=4 match exact f32 picks and weights even when TF32 is enabled on NAX" {
     try api.requireGpu();
-    const step5_held = @import("step5_held.zig");
     const test_support = @import("../test_support.zig");
     const matmul = @import("../tensor/matmul.zig");
     const fwd = @import("step5_forward.zig");
 
-    step5_held.releaseHeld();
-    const was = api.engine.enabled;
+    @import("../test_rest.zig").releaseHeld();
+    const was = api.engine.isEnabled();
     defer test_support.restoreEngine(was);
     api.engine.enabled = true;
     defer {
@@ -542,12 +454,11 @@ test "step5 router: rows=1 and rows=4 match exact f32 picks and weights even whe
 
 test "step5 router: mmByRow makes dense BF16 linearBf16 rows=2..4 bit-identical to 1-row decode" {
     try api.requireGpu();
-    const step5_held = @import("step5_held.zig");
     const test_support = @import("../test_support.zig");
     const fwd = @import("step5_forward.zig");
 
-    step5_held.releaseHeld();
-    const was = api.engine.enabled;
+    @import("../test_rest.zig").releaseHeld();
+    const was = api.engine.isEnabled();
     defer test_support.restoreEngine(was);
     api.engine.enabled = true;
     defer {
@@ -623,7 +534,6 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
     const dir = std.mem.span(dir_ptr);
     try api.requireGpu();
 
-    const step5_held = @import("step5_held.zig");
     const step5_load = @import("step5_load.zig");
     const step5_model = @import("step5_model.zig");
     const model_parse = @import("../model_parse.zig");
@@ -631,15 +541,15 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
     const expert_stream = @import("../expert_stream.zig");
     const test_support = @import("../test_support.zig");
 
-    step5_held.releaseHeld();
-    const was = api.engine.enabled;
-    const was_own = api.engine.own_weights;
+    @import("../test_rest.zig").releaseHeld();
+    const was = api.engine.isEnabled();
+    const was_own = api.engine.ownWeights();
     defer {
-        api.engine.own_weights = was_own;
+        api.engine.setOwnWeights(was_own);
         test_support.restoreEngine(was);
     }
     api.engine.enabled = true;
-    api.engine.own_weights = true;
+    api.engine.setOwnWeights(true);
     defer {
         api.engine.close();
         api.engine.trim();
@@ -653,7 +563,7 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
     const io = std.Io.Threaded.global_single_threaded.io();
     var cfg = try model_parse.parseConfig(io, a, dir);
     defer cfg.deinit(a);
-    const own = cfg.step5 orelse return error.Step5ConfigMissing;
+    const own = @import("step5_config.zig").of(&cfg) orelse return error.Step5ConfigMissing;
     const quant = try readQuant(io, a, dir);
     if (quant.expert) |dec| try exl3.kernels.prepareGemmNax(dec, .tile_major, es);
     if (quant.trunk) |dec| try exl3.kernels.prepareGemmNax(dec, .pack, es);
@@ -739,7 +649,7 @@ test "step5 stq: streamed STQ matches resident STQ byte-for-byte across decode, 
 test "step5 stq: 17..32-row applyStored and applyWith route through projectRowsI8 with parity and clean fallback" {
     try api.requireGpu();
     const test_support = @import("../test_support.zig");
-    const was = api.engine.enabled;
+    const was = api.engine.isEnabled();
     defer test_support.restoreEngine(was);
     api.engine.enabled = true;
     defer {

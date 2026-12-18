@@ -2,9 +2,10 @@
 //! thread a key, or a matrix tile for a wide block) and the top-k of each row (one threadgroup a row, or split in
 //! chunks and merged; ties to the lower index). Each launch takes a stream and returns an array the caller frees.
 const std = @import("std");
+const shared_cell = @import("shared_cell.zig");
+const shared_msl = @import("kernels/shared_msl.zig");
 const mlx = @import("mlx.zig");
 const metal_def = @import("metal_def.zig");
-const metal_keys = @import("metal_keys.zig");
 const nax_gate = @import("nax_gate.zig");
 const log = @import("log.zig");
 
@@ -32,215 +33,37 @@ fn ints(vals: []const i32) !A {
 /// proof/dsv41-route/SparseSelectSoundness.lean: full_scan). One threadgroup a row; the split variant runs it on G
 /// chunks of a row, then on the chunks' candidates (ascending in the row's index, so a tie still goes to the lower
 /// index). A variant defines `n`, `xr`, `ELEM(i)` (the key of element i) and `EMIT(p, i)` (pick p is element i).
-pub const TOPK_BODY =
-    \\threadgroup atomic_uint hist[8][256];
-    \\threadgroup uint t_sel[3], t_gt[32], t_eq[32];
-    \\const uint K = uint(kk[0]);
-    \\if (n <= int(K)) {
-    \\  for (int i = int(tid); i < n; i += TG) EMIT(uint(i), i);
-    \\} else {
-    \\  const uint bank = sg & 7u;
-    \\  uint prefix = 0, krem = K;
-    \\  bool exact_cut = false;
-    \\  for (int pass = 0; pass < 4; ++pass) {
-    \\    const int shift = 24 - 8 * pass;
-    \\    const uint hmask = pass == 0 ? 0u : (0xFFFFFFFFu << (shift + 8));
-    \\    for (uint b = tid; b < 8u * 256u; b += uint(TG)) atomic_store_explicit(&hist[b >> 8][b & 255u], 0u, metal::memory_order_relaxed);
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    for (int base = int(sg) * 32; base < n; base += TG) {
-    \\      const int i = base + int(lane);
-    \\      const bool valid = i < n;
-    \\      const uint key = valid ? ELEM(i) : 0u;
-    \\      const bool m = valid && ((key & hmask) == prefix);
-    \\      const uint m_mask = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(m)));
-    \\      if (m_mask != 0u) {
-    \\        const uint b = (key >> shift) & 255u;
-    \\        const uint lead0 = metal::ctz(m_mask);
-    \\        const uint b0 = metal::simd_broadcast(b, ushort(lead0));
-    \\        const uint h0 = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(m && b == b0)));
-    \\        if (lane == lead0) atomic_fetch_add_explicit(&hist[bank][b0], metal::popcount(h0), metal::memory_order_relaxed);
-    \\        const uint rem = m_mask & ~h0;
-    \\        if (rem != 0u) {
-    \\          const uint lead1 = metal::ctz(rem);
-    \\          const uint b1 = metal::simd_broadcast(b, ushort(lead1));
-    \\          const uint h1 = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(((rem & (1u << lane)) != 0u) && b == b1)));
-    \\          if (lane == lead1) atomic_fetch_add_explicit(&hist[bank][b1], metal::popcount(h1), metal::memory_order_relaxed);
-    \\          if (((rem & ~h1) & (1u << lane)) != 0u) atomic_fetch_add_explicit(&hist[bank][b], 1u, metal::memory_order_relaxed);
-    \\        }
-    \\      }
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    if (sg == 0u) {
-    \\      uint c[8], tot = 0;
-    \\      for (int j = 0; j < 8; ++j) {
-    \\        const uint idx_b = 255u - (lane * 8u + uint(j));
-    \\        uint sum_b = 0u;
-    \\        #pragma clang loop unroll(full)
-    \\        for (uint bk = 0u; bk < 8u; ++bk) sum_b += atomic_load_explicit(&hist[bk][idx_b], metal::memory_order_relaxed);
-    \\        c[j] = sum_b;
-    \\        tot += sum_b;
-    \\      }
-    \\      const uint before = metal::simd_prefix_exclusive_sum(tot);
-    \\      const bool mine = before < krem && before + tot >= krem;
-    \\      if (mine) {
-    \\        uint acc = before;
-    \\        int j = 0;
-    \\        for (; j < 8; ++j) { if (acc + c[j] >= krem) break; acc += c[j]; }
-    \\        t_sel[0] = prefix | (uint(255u - (lane * 8u + uint(j))) << shift);
-    \\        t_sel[1] = krem - acc;
-    \\        t_sel[2] = (acc + c[j] == krem) ? 1u : 0u;
-    \\      }
-    \\    }
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    prefix = t_sel[0];
-    \\    krem = t_sel[1];
-    \\    exact_cut = t_sel[2] != 0u;
-    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\    if (exact_cut) break;
-    \\  }
-    \\  const int nsg = TG / 32;
-    \\  const int sc = (n + nsg - 1) / nsg;
-    \\  const int s0 = int(sg) * sc, s1 = metal::min(n, s0 + sc);
-    \\  uint sg_gt = 0u, sg_eq = 0u;
-    \\  for (int base = s0; base < s1; base += 32) {
-    \\    const int i = base + int(lane);
-    \\    const bool valid = i < s1;
-    \\    const uint key = valid ? ELEM(i) : 0u;
-    \\    const bool is_gt = valid && (exact_cut ? (key >= prefix) : (key > prefix));
-    \\    const bool is_eq = valid && !exact_cut && (key == prefix);
-    \\    sg_gt += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_gt))));
-    \\    sg_eq += metal::popcount(uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_eq))));
-    \\  }
-    \\  if (lane == 0u) { t_gt[sg] = sg_gt; t_eq[sg] = sg_eq; }
-    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  uint eq_before = 0u, pos = 0u;
-    \\  for (uint g = 0u; g < sg; ++g) {
-    \\    const uint geq = t_eq[g];
-    \\    const uint gtake = eq_before >= krem ? 0u : metal::min(geq, krem - eq_before);
-    \\    eq_before += geq;
-    \\    pos += t_gt[g] + gtake;
-    \\  }
-    \\  const uint take_sg = eq_before >= krem ? 0u : metal::min(sg_eq, krem - eq_before);
-    \\  if (sg_gt + take_sg > 0u) {
-    \\    uint taken = 0u;
-    \\    for (int base = s0; base < s1; base += 32) {
-    \\      const int i = base + int(lane);
-    \\      const bool valid = i < s1;
-    \\      const uint key = valid ? ELEM(i) : 0u;
-    \\      const bool is_gt = valid && (exact_cut ? (key >= prefix) : (key > prefix));
-    \\      const bool is_eq = valid && !exact_cut && (key == prefix);
-    \\      const uint eq_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(is_eq)));
-    \\      const uint eq_before_lane = metal::popcount(eq_m & ((1u << lane) - 1u));
-    \\      const bool take_me = is_eq && (taken + eq_before_lane < take_sg);
-    \\      const bool pick = is_gt || take_me;
-    \\      const uint pk_m = uint(static_cast<metal::simd_vote::vote_t>(metal::simd_ballot(pick)));
-    \\      if (pick) {
-    \\        const uint off_lane = metal::popcount(pk_m & ((1u << lane) - 1u));
-    \\        EMIT(pos + off_lane, i);
-    \\      }
-    \\      pos += metal::popcount(pk_m);
-    \\      taken += metal::popcount(eq_m);
-    \\    }
-    \\  }
-    \\}
-;
+pub const TOPK_BODY = shared_msl.sparse.TOPK_BODY;
 
-pub const TOPK_PRE =
-    \\const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-;
+pub const TOPK_PRE = shared_msl.sparse.TOPK_PRE;
 
-pub const TOPK_SOURCE = TOPK_PRE ++
-    \\const int l = threadgroup_position_in_grid.y, n = x_shape[1];
-    \\const auto xr = x + size_t(l) * n;
-    \\#define ELEM(i) sushi_key(xr[i])
-    \\#define EMIT(p, i) out[size_t(l) * K + (p)] = (i)
-    \\
-++ TOPK_BODY;
+pub const TOPK_SOURCE = shared_msl.sparse.TOPK_SOURCE;
 
 /// Chunk g of G of each row: its K picks as row indices, `[L, G * K]`; kk = {K, G}.
-pub const TOPK_CHUNK_SOURCE = TOPK_PRE ++
-    \\const int l = threadgroup_position_in_grid.y, g = threadgroup_position_in_grid.x, G = kk[1], N = x_shape[1];
-    \\const size_t c0 = size_t(N) * g / G;
-    \\const int n = int(size_t(N) * (g + 1) / G - c0);
-    \\const auto xr = x + size_t(l) * N + c0;
-    \\#define ELEM(i) sushi_key(xr[i])
-    \\#define EMIT(p, i) out[(size_t(l) * G + g) * kk[0] + (p)] = int(c0) + (i)
-    \\
-++ TOPK_BODY;
+pub const TOPK_CHUNK_SOURCE = shared_msl.sparse.TOPK_CHUNK_SOURCE;
 
 /// `TOPK_SOURCE` that writes -1 for a pick not under its row's length `lens[l]`.
-pub const TOPK_BELOW_SOURCE = TOPK_PRE ++
-    \\const int l = threadgroup_position_in_grid.y, n = x_shape[1];
-    \\const auto xr = x + size_t(l) * n;
-    \\#define ELEM(i) sushi_key(xr[i])
-    \\#define EMIT(p, i) out[size_t(l) * K + (p)] = (int(i) < lens[l] ? int(i) : -1)
-    \\
-++ TOPK_BODY;
+pub const TOPK_BELOW_SOURCE = shared_msl.sparse.TOPK_BELOW_SOURCE;
 
 /// The K largest of each row of `x` among its candidate indices `ids` `[L, C]` (ascending).
-pub const TOPK_MERGE_SOURCE = TOPK_PRE ++
-    \\const int l = threadgroup_position_in_grid.y, n = ids_shape[1];
-    \\const auto xr = x + size_t(l) * x_shape[1];
-    \\const auto ir = ids + size_t(l) * n;
-    \\#define ELEM(i) sushi_key(xr[ir[i]])
-    \\#define EMIT(p, i) out[size_t(l) * kk[0] + (p)] = ir[i]
-    \\
-++ TOPK_BODY;
+pub const TOPK_MERGE_SOURCE = shared_msl.sparse.TOPK_MERGE_SOURCE;
 
-pub const TOPK_HEADER = metal_keys.HEADER ++
-    \\inline uint sushi_key(float f) { return sushi_float_key_nan_high(f); }
-;
+pub const TOPK_HEADER = shared_msl.sparse.TOPK_HEADER;
 
 /// The indexer's scores `[L, nb]`: sum over heads of weight * relu(q_h . k_n), a weight being its projection times
 /// `wsc`, keys read in their cached dtype, -inf past the groups row l's query sees ((p0 + l + 1) / ratio).
 /// meta = {p0, ratio}.
-pub const IDX_SCORE_FIRST =
-    \\const int n = thread_position_in_grid.x, l = thread_position_in_grid.y;
-    \\const uint tid = thread_index_in_threadgroup, tgn = threads_per_threadgroup.x;
-;
+pub const IDX_SCORE_FIRST = shared_msl.sparse.IDX_SCORE_FIRST;
 
-pub const IDX_SCORE_SECOND =
-    \\#ifdef SUSHI_METALLIB
-    \\constexpr int IH_CAP = 64;
-    \\threadgroup float qs[QS_CAP];
-    \\#else
-    \\constexpr int IH_CAP = IH;
-    \\threadgroup float qs[IH * IHD];
-    \\#endif
-    \\for (uint k = tid; k < uint(IH * IHD); k += tgn) qs[k] = float(q[l * IH * IHD + k]);
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\if (n >= nb) return;
-    \\float dots[IH_CAP];
-    \\#pragma clang loop unroll(full)
-    \\for (int h = 0; h < IH_CAP; ++h) { if (h >= IH) break; dots[h] = 0.0f; }
-;
+pub const IDX_SCORE_SECOND = shared_msl.sparse.IDX_SCORE_SECOND;
 
-pub const IDX_SCORE_DOT =
-    \\for (int j = 0; j < IHD; ++j) {
-    \\  const float kv = KEY(j);
-    \\  #pragma clang loop unroll(full)
-    \\  for (int h = 0; h < IH_CAP; ++h) { if (h >= IH) break; dots[h] += qs[h * IHD + j] * kv; }
-    \\}
-    \\float s = 0.0f;
-    \\#pragma clang loop unroll(full)
-    \\for (int h = 0; h < IH_CAP; ++h) { if (h >= IH) break; s += (float(w[l * IH + h]) * wsc[0]) * metal::max(dots[h], 0.0f); }
-;
+pub const IDX_SCORE_DOT = shared_msl.sparse.IDX_SCORE_DOT;
 
-pub const IDX_SCORE_TAIL =
-    \\const int seen = (meta[0] + l + 1) / meta[1];
-    \\scores[size_t(l) * nb + n] = n < seen ? s : -INFINITY;
-;
+pub const IDX_SCORE_TAIL = shared_msl.sparse.IDX_SCORE_TAIL;
 
-pub const IDX_SCORE_LAST = IDX_SCORE_DOT ++ IDX_SCORE_TAIL;
+pub const IDX_SCORE_LAST = shared_msl.sparse.IDX_SCORE_LAST;
 
-pub const IDX_SCORE_SOURCE: [:0]const u8 = IDX_SCORE_FIRST ++
-    \\const int nb = keys_shape[0];
-    \\
-++ IDX_SCORE_SECOND ++
-    \\const device KT* kr = keys + size_t(n) * IHD;
-    \\#define KEY(j) float(kr[j])
-    \\
-++ IDX_SCORE_LAST;
+pub const IDX_SCORE_SOURCE = shared_msl.sparse.IDX_SCORE_SOURCE;
 
 /// `IDX_SCORE_SOURCE` for a wide block: one threadgroup a (query, KT-key tile), its four simdgroups each KT/4 keys x
 /// every head on 8x8 matrix ops over the keys staged in threadgroup memory; a head tile is relu'd, weighted and
@@ -455,24 +278,30 @@ pub const IDX_TILE_NAX_SOURCE =
 var idx_tile_nax_def = Def{ .name = "sushi_index_tile_nax", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_TILE_NAX_SOURCE, .header = metal_def.NAX_HEADER };
 
 /// Threads a top-k threadgroup runs; `probeTopk` halves it where the GPU caps a kernel lower.
-pub var topk_tg: usize = 1024;
+pub const SharedState = struct {
+    topk_tg: usize = 1024,
+};
+pub const state_cell = shared_cell.Shared(SharedState, "sparse_select_state", .{});
+pub inline fn shared() *SharedState {
+    return state_cell.get();
+}
 
 /// Launches the top-k kernels (one threadgroup a row, chunked and merged, cut at each row's length) at `topk_tg`
 /// threads, halving it until they run: Metal grants them fewer than 1024 threads a group on some GPUs (M1, M2). Every
 /// arch whose forward launches one runs this at its load, before a plan records a launch; all four are launched, so
 /// the width is the GPU's, whichever arch loads first.
 pub fn probeTopk(s: mlx.mlx_stream) !void {
-    defer mlx.expected_refusal = null;
-    const widest = topk_tg;
+    defer mlx.setExpectedRefusal(null);
+    const widest = shared().topk_tg;
     while (true) {
         // The floor's refusal is the load's error, logged as one.
-        mlx.expected_refusal = if (topk_tg > 32) "Thread group size" else null;
+        mlx.setExpectedRefusal(if (shared().topk_tg > 32) "Thread group size" else null);
         probeTopkOnce(s) catch |e| {
-            if (e != error.MlxError or topk_tg <= 32 or !mlx.takeErrorIf("Thread group size")) return e;
-            topk_tg /= 2;
+            if (e != error.MlxError or shared().topk_tg <= 32 or !mlx.takeErrorIf("Thread group size")) return e;
+            shared().topk_tg /= 2;
             continue;
         };
-        if (topk_tg < widest) log.info("[engine] top-k kernels run {d} threads a group on this GPU (widest {d})\n", .{ topk_tg, widest });
+        if (shared().topk_tg < widest) log.info("[engine] top-k kernels run {d} threads a group on this GPU (widest {d})\n", .{ shared().topk_tg, widest });
         return;
     }
 }
@@ -534,7 +363,7 @@ pub fn topkIndicesBelow(s: mlx.mlx_stream, x: A, rows: usize, k: usize, lens: A)
     const kk = try ints(&.{@intCast(k)});
     defer _ = mlx.mlx_array_free(kk);
     var o: [1]A = undefined;
-    try launch(s, &topk_below_def, &.{ x, kk, lens }, &.{.{ .shape = &.{ ci(rows), ci(k) }, .dt = .int32 }}, .{ topk_tg, rows, 1 }, .{ topk_tg, 1, 1 }, &.{.{ .name = "TG", .v = ci(topk_tg) }}, &.{}, &o);
+    try launch(s, &topk_below_def, &.{ x, kk, lens }, &.{.{ .shape = &.{ ci(rows), ci(k) }, .dt = .int32 }}, .{ shared().topk_tg, rows, 1 }, .{ shared().topk_tg, 1, 1 }, &.{.{ .name = "TG", .v = ci(shared().topk_tg) }}, &.{}, &o);
     return o[0];
 }
 
@@ -542,21 +371,21 @@ pub fn topkIndicesBelow(s: mlx.mlx_stream, x: A, rows: usize, k: usize, lens: A)
 pub fn topkIndicesSplit(s: mlx.mlx_stream, x: A, k: usize, splits: usize) !A {
     const L = dim(x, 0);
     var o: [1]A = undefined;
-    const tmpl: []const Tmpl = &.{.{ .name = "TG", .v = ci(topk_tg) }};
+    const tmpl: []const Tmpl = &.{.{ .name = "TG", .v = ci(shared().topk_tg) }};
     const spec: []const OutSpec = &.{.{ .shape = &.{ ci(L), ci(k) }, .dt = .int32 }};
     // k rides in a buffer: as a template arg every index width up to index_topk was its own Metal compile.
     const kk = try ints(&.{@intCast(k)});
     defer _ = mlx.mlx_array_free(kk);
     if (splits <= 1) {
-        try launch(s, &topk_def, &.{ x, kk }, spec, .{ topk_tg, L, 1 }, .{ topk_tg, 1, 1 }, tmpl, &.{}, &o);
+        try launch(s, &topk_def, &.{ x, kk }, spec, .{ shared().topk_tg, L, 1 }, .{ shared().topk_tg, 1, 1 }, tmpl, &.{}, &o);
         return o[0];
     }
     const ks = try ints(&.{ @intCast(k), @intCast(splits) });
     defer _ = mlx.mlx_array_free(ks);
     var cand: [1]A = undefined;
-    try launch(s, &topk_chunk_def, &.{ x, ks }, &.{.{ .shape = &.{ ci(L), ci(splits * k) }, .dt = .int32 }}, .{ topk_tg * splits, L, 1 }, .{ topk_tg, 1, 1 }, tmpl, &.{}, &cand);
+    try launch(s, &topk_chunk_def, &.{ x, ks }, &.{.{ .shape = &.{ ci(L), ci(splits * k) }, .dt = .int32 }}, .{ shared().topk_tg * splits, L, 1 }, .{ shared().topk_tg, 1, 1 }, tmpl, &.{}, &cand);
     defer _ = mlx.mlx_array_free(cand[0]);
-    try launch(s, &topk_merge_def, &.{ x, cand[0], kk }, spec, .{ topk_tg, L, 1 }, .{ topk_tg, 1, 1 }, tmpl, &.{}, &o);
+    try launch(s, &topk_merge_def, &.{ x, cand[0], kk }, spec, .{ shared().topk_tg, L, 1 }, .{ shared().topk_tg, 1, 1 }, tmpl, &.{}, &o);
     return o[0];
 }
 

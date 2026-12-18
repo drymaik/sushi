@@ -7,7 +7,7 @@ const tokenizer_mod = @import("text/tokenizer.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const generate_mod = @import("generate.zig");
 const model_registry_mod = @import("model_registry.zig");
 const generation_stream = @import("generation_stream.zig");
@@ -22,6 +22,7 @@ const bills_policy = @import("billing/policy.zig");
 const io_util = @import("io_util.zig");
 const sampler = @import("sampler.zig");
 const server_state = @import("server_state.zig");
+const runtime_state = @import("runtime_state.zig");
 
 const Conn = http_conn.Conn;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -164,7 +165,7 @@ pub fn handleCompletions(
     // Spec-decode flags (mirror chat-completions). Logprobs requires full exact per-token logits, so disable spec decode.
     const top_logprobs: ?u32 = if (req.whole("logprobs")) |n| @intCast(n) else null;
     if (!try request_ingress.checkMtpAllowed(allocator, stream, config, lm, req.flag("enable_mtp"), false)) return;
-    const spec_request = requestSpec(config, req, lm.dflash != null, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm));
+    const spec_request = requestSpec(config, req, false, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm));
     const enable_drafter = spec_request.drafter and top_logprobs == null;
     const allow_batch_mtp = spec_request.allow_batch_mtp;
     const enable_mtp_req = spec_request.mtp and top_logprobs == null;
@@ -293,7 +294,7 @@ pub fn idsJob(lm: *LoadedModel, ids: []const u32, max_tokens: u32, sampling: sam
         .max_tokens = request_policy.clampMaxTokens(max_tokens, true, ids.len, effective_ctx),
         .sampling = sampling,
         .eos_token_ids = eos,
-        .enable_drafter = !no_drafts and lm.dflash != null,
+        .enable_drafter = false,
         .enable_mtp = request_admission.admitMtpForCtx(mtp, ids.len),
         .allow_batch_mtp = true,
         .keep_ids = true,
@@ -321,9 +322,9 @@ pub fn completeIds(allocator: std.mem.Allocator, lm: *LoadedModel, ids: []const 
     const effective_ctx = bills_mlx.getEffectiveContextLength(config);
     if (ids.len >= effective_ctx) return error.PromptExceedsContext;
     const sampling = requestSampling(config, req);
-    const spec_request = requestSpec(config, req, lm.dflash != null, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm));
+    const spec_request = requestSpec(config, req, false, lm.mtp != null, request_admission.nativeMeasuredMoeHead(lm));
     const enable_mtp = request_admission.admitMtpForCtx(spec_request.mtp, ids.len);
-    const spec = request_admission.requestSpecModes(spec_request.drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
+    const spec = request_admission.requestSpecModes(spec_request.drafter, enable_mtp, false, request_admission.mtpCapable(lm), sampling);
 
     return generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, ids, ids, request_policy.clampMaxTokens(max_tokens, true, ids.len, effective_ctx), sampling, requestEosSlice(config, req), 0, false, false, spec.use_drafter, spec.use_mtp, spec_request.allow_batch_mtp, request_admission.getTimeoutNs(), null, &.{}, request_parse.requestCacheKey(root), request_parse.parseKvQuantOverride(root), null, .{ .stops = &.{}, .completion_skip_special = true, .keep_ids = true }, null, null);
 }
@@ -1033,10 +1034,10 @@ test "completions sampling: the body outranks the launch flag, which outranks th
     try testing.expectEqual(@as(f32, 0.95), gen.top_p);
     try testing.expectEqual(@as(u32, 20), gen.top_k);
 
-    const saved = server_state.server_config;
-    defer server_state.server_config = saved;
-    server_state.server_config.default_temperature = 0.3;
-    server_state.server_config.default_top_k = 5;
+    const saved = runtime_state.shared().server_config;
+    defer runtime_state.shared().server_config = saved;
+    runtime_state.shared().server_config.default_temperature = 0.3;
+    runtime_state.shared().server_config.default_top_k = 5;
     const flag = requestSampling(&config, try rootOf(a, "{}"));
     try testing.expectEqual(@as(f32, 0.3), flag.temperature);
     try testing.expectEqual(@as(u32, 5), flag.top_k);
@@ -1075,13 +1076,11 @@ test "completions spec: a request's own switches outrank the model's defaults, a
 test "idsJob: a host's token ids refuse an empty or full prompt, clamp max_tokens to the context, and no_drafts keeps every head off" {
     var config: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .pinned_context = 64 };
     var tok: tokenizer_mod.Tokenizer = undefined;
-    var head: @import("dflash.zig").DflashModel = undefined;
     var lm: LoadedModel = undefined;
     lm.config = &config;
     lm.tokenizer = &tok;
     lm.handle = null;
     lm.mtp = null;
-    lm.dflash = &head;
     const ids: [64]u32 = @splat(7);
     const eos = [_]u32{2};
     try testing.expectError(error.EmptyPrompt, idsJob(&lm, ids[0..0], 8, .{}, &eos, false));
@@ -1089,7 +1088,7 @@ test "idsJob: a host's token ids refuse an empty or full prompt, clamp max_token
     const job = try idsJob(&lm, ids[0..60], 100, .{ .temperature = 0.5 }, &eos, false);
     try testing.expectEqual(@as(u32, 4), job.max_tokens);
     try testing.expectEqual(@as(f32, 0.5), job.sampling.temperature);
-    try testing.expect(job.enable_drafter and job.keep_ids and job.allow_batch_mtp);
+    try testing.expect(!job.enable_drafter and job.keep_ids and job.allow_batch_mtp);
     try testing.expectEqualSlices(u32, &eos, job.eos_token_ids);
     const plain = try idsJob(&lm, ids[0..60], 2, .{}, &eos, true);
     try testing.expectEqual(@as(u32, 2), plain.max_tokens);
@@ -1110,7 +1109,6 @@ test "completions return_progress keeps cache <= processed <= total and stays mo
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1482,7 +1480,6 @@ test "POST /v1/completions with a prompt that tokenizes to nothing answers 400 b
     lm.config = &cfg;
     lm.tokenizer = &tok;
     lm.handle = null;
-    lm.dflash = null;
     lm.mtp = null;
 
     var sv: [2]std.posix.fd_t = undefined;
@@ -1595,7 +1592,6 @@ test "handleStreamingCompletion catches WriteFailed mid-stream, cancels slot, an
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;

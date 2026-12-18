@@ -380,5 +380,5 @@ test "M-09: repack resolvePack refuses short name when HOME is unset instead of 
     const abs = try repack.resolvePack(a, io(), "/nonexistent/pack", null);
     defer a.free(abs);
     try testing.expectEqualStrings("/nonexistent/pack", abs);
-    try testing.expectError(error.HomeNotSet, repack.resolvePack(a, io(), @import("cli.zig").aliases[0].name, null));
+    try testing.expectError(error.HomeNotSet, repack.resolvePack(a, io(), @import("cli.zig").aliases()[0].name, null));
 }

@@ -193,7 +193,7 @@ fn checkAdaptiveArena(m: *M) !void {
     const Need = @import("../tensor/plan/plan_api.zig").region.Need;
     const Probe = struct {
         fn run(mdl: *M, visits: *u8, fail: bool) !Need {
-            const size = tp.planned_size;
+            const size = tp.shared().planned_size;
             try std.testing.expectEqual(@as(u32, 512) / size, mdl.cfg.moe_inter);
             const plan = @import("../tensor/plan/plan_api.zig");
             var rec = plan.Recorder.begin(std.testing.allocator);
@@ -211,7 +211,7 @@ fn checkAdaptiveArena(m: *M) !void {
             return .{ .scratch = if (size == 2) 123 else 10, .host = if (size == 4) 87 else 12 };
         }
     };
-    const saved = tp.planned_size;
+    const saved = tp.shared().planned_size;
     defer tp.setPlannedSize(saved);
     tp.setPlannedSize(3);
     var visits: u8 = 0;
@@ -219,7 +219,7 @@ fn checkAdaptiveArena(m: *M) !void {
     try std.testing.expectEqual(@as(u8, 7), visits);
     try std.testing.expectEqual(Need{ .scratch = 123, .host = 87 }, need);
     try std.testing.expectError(error.InjectedProbeFailure, plans.measureModes(m, .{ &visits, true }, Probe.run));
-    try std.testing.expectEqual(@as(u32, 3), tp.planned_size);
+    try std.testing.expectEqual(@as(u32, 3), tp.shared().planned_size);
     try std.testing.expectEqual(@as(u32, 512), m.cfg.moe_inter);
     var mounted: plans.Plans = .{ .gpa = std.testing.allocator, .reach = 32 };
     var recorded: plans.Plans = .{ .gpa = std.testing.allocator, .reach = 32 };
@@ -239,7 +239,7 @@ fn checkAdaptiveArena(m: *M) !void {
     defer core.closePool(gate) catch {};
     var trunk: @import("../trunk.zig").Trunk = undefined;
     trunk.arch_state = .{};
-    trunk.arch_state.dsv41.model = m;
+    @import("dsv41_state.zig").of(&trunk).model = m;
     for ([_]u32{ 2, 4, 1 }) |size| {
         try mode.rebindTpMode(m, 0, size);
         try std.testing.expect(m.plans == &mounted and m.recorded == &recorded);
@@ -530,9 +530,9 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     var sc = scopes.Scope.plain(std.testing.allocator, mlx.engine.stream());
     defer sc.deinit();
     const a: abl.Active = .{ .direction = &.{ 0.6, 0.8 }, .strength = 0.5, .hash = 7, .profile_idx = 0 };
-    const saved = proj.spans;
-    proj.spans = &.{ .{ .active = null, .rows = 1 }, .{ .active = a, .rows = 1 } };
-    defer proj.spans = saved;
+    const saved = proj.shared().spans;
+    proj.shared().spans = &.{ .{ .active = null, .rows = 1 }, .{ .active = a, .rows = 1 } };
+    defer proj.shared().spans = saved;
     const values = [4]f32{ 1, 2, 3, 4 };
     var expected = values;
     abl.project(expected[2..], a.direction, a.strength);
@@ -563,10 +563,10 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     // Defensive bounds checks on projection shape & span invariants.
     const bad_dir: abl.Active = .{ .direction = &.{ 1, 0, 0 }, .strength = 0.5, .hash = 8, .profile_idx = 0 };
     try std.testing.expectError(error.Dsv41ProjectionShape, proj.project(&sc, emb, bad_dir));
-    proj.spans = &.{.{ .active = a, .rows = 1 }};
+    proj.shared().spans = &.{.{ .active = a, .rows = 1 }};
     try std.testing.expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
     var too_many: [@import("dsv41_store.zig").max_joined_slots + 1]proj.Span = @splat(.{ .active = null, .rows = 0 });
-    proj.spans = &too_many;
+    proj.shared().spans = &too_many;
     try std.testing.expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
 }
 

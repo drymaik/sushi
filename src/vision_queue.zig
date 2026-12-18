@@ -13,11 +13,12 @@ const ModelConfig = model_mod.ModelConfig;
 const VisionEncoder = vision_mod.VisionEncoder;
 const LoadedModel = model_registry_mod.LoadedModel;
 const testing = std.testing;
-const scheduler_mod = @import("scheduler.zig");
-const Scheduler = scheduler_mod.Scheduler;
-const Slot = scheduler_mod.Slot;
+const scheduler_state = @import("scheduler/state.zig");
+const scheduler_mod = @import("module_root").engine_backend.scheduler;
+const Scheduler = scheduler_state.Scheduler;
+const Slot = scheduler_state.Slot;
 const destroyAbandoned = scheduler_mod.destroyAbandoned;
-const submitTestScheduler = scheduler_mod.submitTestScheduler;
+const submitTestScheduler = scheduler_state.submitTestScheduler;
 const takeOrphanedVisionLocked = scheduler_mod.takeOrphanedVisionLocked;
 const takeTeardownLocked = scheduler_mod.takeTeardownLocked;
 
@@ -848,7 +849,7 @@ test "a submit that fails once its slot is built hands the slot to the inference
 }
 
 test "a submit that fails before its slot exists hands the vision array to the inference thread" {
-    try test_note.needArchs(&.{"glm5"});
+    try test_note.needArchs(&.{"step5"});
     const Probe = struct {
         var inference_id: std.Thread.Id = undefined;
         var frees: usize = 0;
@@ -881,7 +882,7 @@ test "a submit that fails before its slot exists hands the vision array to the i
             sch.shutdown = .init(false);
             sch.queue_cap = 2;
             sch.in_flight = 0;
-            sch.req_seq = .init(scheduler_mod.first_request_id);
+            sch.req_seq = .init(scheduler_state.first_request_id);
             sch.pending = .empty;
             sch.cleanup_head = null;
             sch.cleanup_tail = null;
@@ -917,9 +918,9 @@ test "a submit that fails before its slot exists hands the vision array to the i
     model.config = null;
     try Probe.expectHandedOver(testing.allocator, &model, .dense, error.ModelNotReady);
 
-    var glm_cfg = ModelConfig{ .num_hidden_layers = 0, .model_type = "glm5_next" };
-    model.config = &glm_cfg;
-    try Probe.expectHandedOver(testing.allocator, &model, .affine(4), error.GlmKvQuantUnsupported);
+    var step5_cfg = ModelConfig{ .num_hidden_layers = 0, .model_type = "step5_vl" };
+    model.config = &step5_cfg;
+    try Probe.expectHandedOver(testing.allocator, &model, .{ .scheme = .affine, .bits = 2, .group_size = 64 }, error.Step5KvWidthUnsupported);
 
     // Every allocation Slot.init makes is a point where it can fail.
     model.config = &cfg;
@@ -1074,7 +1075,7 @@ test "a restored prefix lets the encode skip its images, and the rest match a fu
     var model: LoadedModel = undefined;
     model.config = &cfg;
     model.handle = null;
-    var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.mlx_default_cpu_stream_new() };
+    var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.engine.stream() };
     model.vision_encoder = &encoder;
     vision_block_test_hook = Probe.tower;
     sch.services.vision.encode_available = Probe.available;
@@ -1206,7 +1207,7 @@ test "undecoded images are decoded a window at a time, freed after their tower c
     var model: LoadedModel = undefined;
     model.config = &cfg;
     model.handle = null;
-    var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.mlx_default_cpu_stream_new() };
+    var encoder: VisionEncoder = .{ .allocator = testing.allocator, .s = mlx.engine.stream() };
     model.vision_encoder = &encoder;
     vision_block_test_hook = Probe.tower;
     sch.services.vision.encode_available = Probe.available;
@@ -1454,7 +1455,7 @@ test "a media encode runs one image or frame group a step, and a cancel between 
     var model: LoadedModel = undefined;
     model.config = &cfg;
     model.handle = null;
-    var encoder = VisionEncoder{ .allocator = testing.allocator, .s = mlx.mlx_default_cpu_stream_new() };
+    var encoder = VisionEncoder{ .allocator = testing.allocator, .s = mlx.engine.stream() };
     defer _ = mlx.mlx_stream_free(encoder.s);
     model.vision_encoder = &encoder;
     vision_block_test_hook = StepProbe.tower;

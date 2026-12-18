@@ -26,7 +26,7 @@ const all_domain = "sushi-engine-all-v1\x00";
 /// dispatch, function-constant specialization, or D97 static-bill arena planning.
 pub const excluded_top_dirs = [_][]const u8{
     "assets",
-    "encoder",
+    "bento",
     "exl3_ubench",
     "fixtures",
     "litegpu",
@@ -42,9 +42,9 @@ pub const excluded_top_dirs = [_][]const u8{
 /// Explicitly audited non-engine top-level files directly under `src/` that cannot affect Metal kernel
 /// dispatch, function-constant specialization, or D97 static-bill arena planning.
 /// Note: `setting_source.zig`, `model_settings.zig`, `settings_schema.zig`, `settings_resolve.zig`,
-/// `server_state.zig`, `status.zig`, `ablation.zig`, `arm_trial.zig`, `expert_usage.zig`,
+/// `runtime_state.zig`, `status.zig`, `ablation.zig`, `arm_trial.zig`, `expert_usage.zig`,
 /// `round_meter.zig`, `imatrix.zig`, `kv_disk_*`, and `prefix_cache_*` are deliberately KEPT IN THE
-/// DIGEST (fail-closed).
+/// DIGEST (fail-closed); HTTP/MCP/scheduler-only `server_state.zig` is excluded.
 pub const excluded_top_files = [_][]const u8{
     // HTTP / SSE / WS / OpenAI / Anthropic / Gemini / WebUI routes & request parsing
     "anthropic.zig",
@@ -70,13 +70,17 @@ pub const excluded_top_files = [_][]const u8{
     "responses.zig",
     "responses_api.zig",
     "server.zig",
+    "server_state.zig",
     "settings_api.zig",
     "stream_pump.zig",
     "webui.zig",
     "ws.zig",
     // CLI / Help / Launch / Downloads / Updates / REPL / Tools / Sushibar / Bento / Version
+    "bento_abi.zig",
     "bento_host.zig",
+    "bento_link_host.zig",
     "bento_main.zig",
+    "bento_unit_host.zig",
     "cli.zig",
     "cli_dispatch.zig",
     "cli_error.zig",
@@ -89,6 +93,7 @@ pub const excluded_top_files = [_][]const u8{
     "help.zig",
     "hf_pull.zig",
     "launch.zig",
+    "loop_catalog.zig",
     "loop_download.zig",
     "opencode_persist.zig",
     "repl_input.zig",
@@ -140,8 +145,6 @@ pub const excluded_top_files = [_][]const u8{
 };
 
 pub const BuildKnobs = struct {
-    mlx_c_version: []const u8 = "",
-    mlx_sha: []const u8 = "",
     host_tier: bool = false,
     include_test_kernels: bool = false,
 };
@@ -426,10 +429,6 @@ pub fn resolve(
 }
 
 fn updateKnobs(h: *Sha256, knobs: BuildKnobs) void {
-    h.update(knobs.mlx_c_version);
-    h.update("\x00");
-    h.update(knobs.mlx_sha);
-    h.update("\x00");
     const flags = [2]u8{ @intFromBool(knobs.host_tier), @intFromBool(knobs.include_test_kernels) };
     h.update(&flags);
 }
@@ -577,7 +576,7 @@ const embedded_metal = [_]struct { []const u8, []const u8 }{
     .{ "exl3/project_rows_source.zig", "42cf9381a05afe33f14ab6c8b3b7b357bafc6d56fcc8318c2cce460f14b138ca" },
     .{ "exl3/kernels_source_i8.zig", "6d8f4001e4044dc7622ccef2c52d4e983a44fb7c92f3ef09d0848500a0772394" },
     .{ "exl3/rate_groups_kernels.zig", "e00d99fcdec8558c10eb5dadcad169e10c4cacd82c989e3bce81602cf10fe3c4" },
-    .{ "tensor/metallib_exl3_rg.zig", "9c682d36830a2ec9311479b4a13d7e89fb7099818e3c36829727b6e397d02973" },
+    .{ "tensor/metallib_exl3_rg.zig", "f13ca1384e16ced968685e40da25724d439c6c468a67de3d2331133488811045" },
 };
 
 fn hashHostFile(host: *Sha256, rel: []const u8, bytes: []u8) void {
@@ -700,7 +699,7 @@ test "engine digest: fail-closed common/per-arch isolation, non-engine exclusion
     try writeTestFile(io, tmp.dir, "src/cli_serve.zig", "pub const c = 1;\n");
     try writeTestFile(io, tmp.dir, "src/tests.zig", "test {}\n");
 
-    const knobs: BuildKnobs = .{ .mlx_c_version = "0.1", .mlx_sha = "abc", .host_tier = false, .include_test_kernels = false };
+    const knobs: BuildKnobs = .{ .host_tier = false, .include_test_kernels = false };
 
     var t0 = try computeTree(io, a, tmp.dir);
     defer t0.deinit(a);
@@ -779,8 +778,8 @@ test "engine digest: fail-closed common/per-arch isolation, non-engine exclusion
     try std.testing.expect(!std.mem.eql(u8, r_shared.forArch("dsv41"), r_new.forArch("dsv41")));
     try std.testing.expect(!std.mem.eql(u8, r_shared.forArch("qwen4"), r_new.forArch("qwen4")));
 
-    // Build knobs (include_test_kernels / host_tier / mlx_sha) change resolved digests.
-    var r_test_k = try resolve(a, &t_new, .{ .mlx_c_version = "0.1", .mlx_sha = "abc", .host_tier = false, .include_test_kernels = true });
+    // Build knobs (include_test_kernels / host_tier) change resolved digests.
+    var r_test_k = try resolve(a, &t_new, .{ .host_tier = false, .include_test_kernels = true });
     defer r_test_k.deinit(a);
     try std.testing.expect(!std.mem.eql(u8, r_new.forArch("dsv41"), r_test_k.forArch("dsv41")));
 
@@ -828,7 +827,7 @@ test "engine digest: real repository src/ scans cleanly with expected arches and
     defer resolved.deinit(a);
 
     // Every registered arch with an arch.zig is discovered dynamically and gets a distinct digest.
-    try std.testing.expect(tree.arches.len >= 4);
+    try std.testing.expect(tree.arches.len >= 3);
     try std.testing.expect(!std.mem.eql(u8, resolved.forArch("dsv41"), &resolved.all));
     try std.testing.expect(!std.mem.eql(u8, resolved.forArch("qwen4"), &resolved.all));
     try std.testing.expect(!std.mem.eql(u8, resolved.forArch("dsv41"), resolved.forArch("qwen4")));

@@ -6,7 +6,7 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const decode_constraints = @import("text/decode_constraints.zig");
 const reply_tags = @import("reply_tags.zig");
 const stop_seq_mod = @import("stop_sequences.zig");
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("scheduler/state.zig");
 const slot_admission = @import("slot_admission.zig");
 const server_state = @import("server_state.zig");
 const http_conn = @import("http_conn.zig");
@@ -148,7 +148,7 @@ pub fn submitSurfaceSlot(
     const stream_mode = request_admission.pickStreamMode(
         job.enable_drafter,
         job.enable_mtp,
-        job.lm.dflash != null,
+        false,
         request_admission.mtpCapable(job.lm),
         job.sampling,
     );
@@ -175,7 +175,6 @@ pub fn submitSurfaceSlot(
         .max_tokens = job.max_tokens,
         .timeout_ns = request_admission.getTimeoutNs(),
         .enable_drafter = stream_mode == .drafter,
-        .dflash = if (stream_mode == .drafter) job.lm.dflash else null,
         .drafter_block_size = job.lm.drafter_block_size,
         .allow_batch_mtp = job.allow_batch_mtp,
         .enable_mtp = stream_mode == .mtp,
@@ -214,7 +213,7 @@ pub fn runNonStreaming(
     const spec = request_admission.requestSpecModes(
         job.enable_drafter,
         job.enable_mtp,
-        job.lm.dflash != null,
+        false,
         request_admission.mtpCapable(job.lm),
         job.sampling,
     );
@@ -670,7 +669,6 @@ test "submitStreamSlot sets may_continue only when thought and continueAfterThou
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -745,7 +743,6 @@ test "StreamPump.run handles null ts.slot, stop sequence truncation, and client 
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -882,7 +879,6 @@ test "StreamPump.run dynamically follows ts.slot across thought continuation" {
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1067,7 +1063,6 @@ test "M-17: 33 simultaneous streaming thought-ending requests at max_concurrent=
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1271,7 +1266,6 @@ test "H1-01: mid-stream and tail emitEvents write failures classify as client_di
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
@@ -1502,7 +1496,6 @@ test "StreamPump.run propagates OutOfMemory from onTokenProgress while classifyi
     lm.path = "";
     lm.config = &cfg;
     lm.handle = null;
-    lm.dflash = null;
     lm.drafter_block_size = 0;
     lm.mtp = null;
     lm.mtp_depth = 0;
