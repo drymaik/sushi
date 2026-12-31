@@ -596,6 +596,7 @@ pub fn loadPrimaryCpuState(
     load_settings.applyWithKv(config, model_override, launch.kv_quant_flag);
     load_settings.stampLoopAvailability(io, config, model_dir);
     load_settings.stampLoraAvailability(io, config, model_dir);
+    load_settings.resolvePickTolerance(config, model_dir);
     if (!launch.loop.isRequested() and config.loop.spec.isRequested()) log.warnYellow(loop_spec.experimental_warning);
     if (effort_mod.shared().think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
         var choices: [std.enums.values(effort_mod.Effort).len]effort_mod.Effort = undefined;

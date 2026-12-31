@@ -316,15 +316,17 @@ Options:
   --wired-margin-gib <n>
                       Extra headroom kept unplanned under iogpu.wired_limit_mb
                         (default: 0 = auto, GPU floor + 512 MiB slack; integers 0..32).
-  --expert-pick-tolerance <n>
+  --expert-pick-tolerance <n|auto>
                       LOSSY, streamed packs only (deprecated; prefer
                         --expert-cache-bias; default: 0 = off, exact
                         routing). A routed expert missing from the
                         cache is replaced by the best cached expert the
                         router did not pick, when that expert's probability
-                        is at least (1 - n) x the missed one's. 0..0.6;
-                        0.3 is a mild setting. A sigmoid router
-                        compares sigmoid probabilities.
+                        is at least (1 - n) x the missed one's. 0..0.6, or
+                        auto: n = pack KLD x top-k / 4, capped at 0.2 (exact
+                        when the pack has no published KLD). 0.3 is a mild
+                        setting. A sigmoid router compares sigmoid
+                        probabilities.
   --expert-cache-bias <level|n>
                       LOSSY, DeepSeek-V4.1, Qwen 4, Mistral 5 (Nano/Flash),
                         and Hy4.1 Flash streamed packs only

@@ -6,6 +6,7 @@ earlier history is mlx-serve's, in that project's changelog.
 
 ## Unreleased
 
+- `--expert-pick-tolerance auto` sets the expert swap budget per pack from its published KLD and routed top-k (capped at 0.2; exact for unpublished packs).
 - SSD prefix-cache restores stage multi-slice `>= 64 KiB` pack runs through 16 KiB-aligned `pread` windows (capped at 2 MiB per worker) and keep up to `max_open_packs = 64` pack descriptors open to stay on Darwin's `F_NOCACHE` DMA fast path.
 - Hy4.1-Flash wide NAX range prefill (`rows >= 64`) hands off `q_lat` and `u_lat` in BF16 and uses `KT = 16` in `sushi_hy4_attn_range_bf16` to cut threadgroup SRAM and register pressure.
 - Streamed Mistral 5 ragged-expert fills read weights directly into slot slabs and decode scales four codes per byte.

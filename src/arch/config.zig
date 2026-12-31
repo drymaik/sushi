@@ -351,6 +351,19 @@ pub fn of(config: *const model.ModelConfig) ?Spec {
     return .{ .tag = tag, .config = config };
 }
 
+/// The published KLD of the pack at `dir`; 0 when the pack is unknown or unmeasured.
+pub fn publishedKld(dir: []const u8) f32 {
+    const base = std.fs.path.basename(std.mem.trimEnd(u8, dir, "/"));
+    for (aliases()) |a| if (std.ascii.eqlIgnoreCase(std.fs.path.basename(a.repo), base)) return a.kld;
+    return 0;
+}
+
+test "publishedKld reads a measured pack by directory name and returns 0 otherwise" {
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0302), publishedKld("/models/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw/"), 1e-6);
+    try std.testing.expectEqual(@as(f32, 0), publishedKld("/models/NemoChonk-Nano-95B-A7B-Preview-Sushi"));
+    try std.testing.expectEqual(@as(f32, 0), publishedKld("/models/not-a-pack"));
+}
+
 pub fn smallerPack(dir: []const u8) ?bool {
     const base = std.fs.path.basename(std.mem.trimEnd(u8, dir, "/"));
     const list = aliases();

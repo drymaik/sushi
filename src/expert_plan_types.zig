@@ -249,6 +249,15 @@ pub fn parsePickTolerance(raw: []const u8) error{InvalidPickTolerance}!f32 {
     return value;
 }
 
+/// Ceiling for `--expert-pick-tolerance auto`, so a lossy pack never swaps past it.
+pub const PICK_AUTO_MAX: f32 = 0.2;
+
+/// `auto` budget: each of the `top_k` routed slots may spend a quarter of the pack's own KLD on swaps; 0 when unmeasured.
+pub fn autoPickTolerance(kld: f32, top_k: u32) f32 {
+    if (!(kld > 0) or top_k == 0) return 0;
+    return @min(PICK_AUTO_MAX, kld * @as(f32, @floatFromInt(top_k)) / 4);
+}
+
 pub fn parseCacheBias(raw: []const u8) error{InvalidCacheBias}!ExpertCacheBias {
     return ExpertCacheBias.parse(raw);
 }

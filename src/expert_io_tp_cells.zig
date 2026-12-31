@@ -70,6 +70,8 @@ pub const expert_io_state_cell = shared_cell.SharedOwned(
 
 pub const ExpertPlanSharedState = struct {
     pick_tolerance: f32 = 0,
+    /// `--expert-pick-tolerance auto`: `pick_tolerance` is set per load from the pack's KLD and top-k.
+    pick_tolerance_auto: bool = false,
 };
 pub const expert_plan_state_cell = shared_cell.SharedOwned(
     .expert_io_tp,

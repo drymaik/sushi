@@ -1019,6 +1019,12 @@ test "expert pick tolerance accepts 0 through 0.6 and names a bad value" {
     try expectError(error.InvalidPickTolerance, parsePickTolerance("nan"));
     try expectError(error.InvalidPickTolerance, parsePickTolerance("nope"));
     try expectError(error.InvalidPickTolerance, parsePickTolerance(""));
+    const plan_types = @import("expert_plan_types.zig");
+    // NemoChonk-Nano 2.75bpw: KLD 0.0302 at top-10 is the 0.08 the owner chose by hand.
+    try t.expectApproxEqAbs(@as(f32, 0.0755), plan_types.autoPickTolerance(0.0302, 10), 1e-5);
+    try t.expectEqual(plan_types.PICK_AUTO_MAX, plan_types.autoPickTolerance(0.1849, 10));
+    try t.expectEqual(@as(f32, 0), plan_types.autoPickTolerance(0, 10));
+    try t.expectEqual(@as(f32, 0), plan_types.autoPickTolerance(0.0302, 0));
 }
 
 test "expert cache bias accepts presets (off|low|medium|high|max) or 0 through 2 and penalizes only the experts the cache lacks" {

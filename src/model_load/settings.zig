@@ -135,6 +135,35 @@ pub fn applyWithKv(config: *ModelConfig, o: model_settings.Override, flag: ?KVQu
 }
 
 /// Total load-time Metal-resident weight + expert-streaming cache/scratch bytes held before serving.
+/// `--expert-pick-tolerance auto`: set the swap budget from this pack's KLD and top-k. Called at each load, before the streamer reads it.
+pub fn resolvePickTolerance(config: *const ModelConfig, model_dir: []const u8) void {
+    const st = expert_plan.shared();
+    if (!st.pick_tolerance_auto) return;
+    const kld = arch_config.publishedKld(model_dir);
+    st.pick_tolerance = expert_plan.autoPickTolerance(kld, config.num_experts_per_tok);
+    if (st.pick_tolerance > 0) {
+        log.info("[expert-swap] --expert-pick-tolerance auto: {d:.4} (pack KLD {d:.4}, top-k {d})\n", .{ st.pick_tolerance, kld, config.num_experts_per_tok });
+    } else {
+        log.info("[expert-swap] --expert-pick-tolerance auto: exact routing (pack KLD unpublished or top-k 0)\n", .{});
+    }
+}
+
+test "pick tolerance auto resolves from the pack's KLD and top-k at load" {
+    const st = expert_plan.shared();
+    const saved_auto = st.pick_tolerance_auto;
+    const saved_tol = st.pick_tolerance;
+    defer {
+        st.pick_tolerance_auto = saved_auto;
+        st.pick_tolerance = saved_tol;
+    }
+    st.pick_tolerance_auto = true;
+    const cfg = ModelConfig{ .num_experts_per_tok = 10 };
+    resolvePickTolerance(&cfg, "/models/NemoChonk-Nano-95B-A7B-Preview-Sushi-STQ-2.75bpw");
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0755), st.pick_tolerance, 1e-5);
+    resolvePickTolerance(&cfg, "/models/my-local-finetune");
+    try std.testing.expectEqual(@as(f32, 0), st.pick_tolerance);
+}
+
 pub fn streamedHeldBytes(config: *const ModelConfig, weights_bytes: u64) u64 {
     if (!config.expert_streaming) return weights_bytes;
     return weights_bytes +| config.expert_cache_bytes +| config.expert_workspace_bytes +| config.expert_bounce_bytes;

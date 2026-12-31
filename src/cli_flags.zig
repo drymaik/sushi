@@ -589,9 +589,13 @@ pub fn tryParseLaunchArgs(
                 },
                 .expert_pick_tolerance => {
                     i += 1;
-                    expert_plan.shared().pick_tolerance = expert_plan.parsePickTolerance(args[i]) catch {
-                        return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-pick-tolerance: expected a number from 0 to 0.6, got '{s}'", .{args[i]}) };
-                    };
+                    if (std.mem.eql(u8, args[i], "auto")) {
+                        expert_plan.shared().pick_tolerance_auto = true;
+                    } else {
+                        expert_plan.shared().pick_tolerance = expert_plan.parsePickTolerance(args[i]) catch {
+                            return .{ .refused = ParseDiagnostic.fmt(.bad_value, "--expert-pick-tolerance: expected a number from 0 to 0.6 or auto, got '{s}'", .{args[i]}) };
+                        };
+                    }
                 },
                 .expert_cache_bias => {
                     i += 1;
@@ -800,7 +804,7 @@ pub fn validateAndFinalize(
 ) !void {
     switch (tryValidateAndFinalize(allocator, io, parsed, ctx)) {
         .ok => {
-            if (expert_plan.shared().pick_tolerance > 0) {
+            if (expert_plan.shared().pick_tolerance > 0 or expert_plan.shared().pick_tolerance_auto) {
                 log.warnYellow(expert_pick_tolerance_deprecated_msg);
             }
         },

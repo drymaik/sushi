@@ -134,6 +134,8 @@ pub const Alias = struct {
     recommend_gb: u32 = 0,
     streams_experts: bool = false,
     serve_flags: []const u8 = "",
+    /// Published 8-category KLD to first EOS; 0 = unmeasured (`--expert-pick-tolerance auto` reads it).
+    kld: f32 = 0,
 };
 
 pub const ExpertStreamTraits = struct {
